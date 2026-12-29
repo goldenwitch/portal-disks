@@ -55,6 +55,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # The tests make disks with the tools that people do.
+      - name: Install the disk tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes dosfstools e2fsprogs fdisk gdisk ntfs-3g
+
       - name: Test
         run: cargo test --workspace --all-targets
 
@@ -125,6 +130,9 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@27.1.0
+
+      - name: Install the disk tools
+        run: sudo apt-get update && sudo apt-get install --yes dosfstools e2fsprogs fdisk gdisk ntfs-3g
 
       # A mutant that makes the tests hang fails this too, since a hang doesn't say what is wrong.
       - name: Mutate and test

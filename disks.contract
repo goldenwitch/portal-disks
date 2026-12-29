@@ -1,0 +1,39 @@
+# The conversations of Portal Disks, between the server, which is the computer that has the disks, and the client, which
+# the person is at.
+#
+# A place or a length on a disk is in bytes. A reason is detail for a person to read.
+
+# Lists the server's disks, as they are now. Each comes as a Disk, then what is said of it, and then Read, which says that
+# this is all of that disk. Listed says that there are no more disks, and Unlisted that the server can't say which it has.
+#
+# Name is what the server's system calls the disk now, which can be another after a restart. Attached is what it is attached by,
+# such as usb. Sector is the size of its sectors. Etag is the server's mark for the disk as it is listed here.
+#
+# A disk that is divided has a Gpt or an Mbr, which are the two kinds of table, and then its Parts and the Frees between them, in the order that
+# they have on the disk. Missized says that its table is for sectors of this other size. One that isn't divided has one of
+# the messages below.
+#
+# What is on a disk or a part comes after its Disk or its Part. Filesystem has its kind, such as ntfs, its name, and how much of
+# it is used, if counted says that this is known. Swap is Linux's, and asleep says that a system left its memory there to go on from. Encrypted and
+# Member have the kind, the second being of a RAID or of LVM. Empty says that nothing is at its start or its end, Unknown that
+# something is and the server doesn't know what, and Unread that it couldn't be read.
+#
+# What has it in use comes after that: Mounted says where, Swapping that it is used as swap, Under names a device that is
+# built on it, and Open a program that has it open.
+kind list = client:List listing
+listing = server:Disk(name text 256, model text 256, serial text 256, attached text 64, length u64, sector u64,
+                      removable bool, read_only bool, etag exact 32) listing
+        / server:Gpt listing / server:Mbr listing / server:Missized(sector u64) listing
+        / server:Part(number u64, name text 256, start u64, length u64) listing
+        / server:Free(start u64, length u64) listing
+        / server:Filesystem(kind text 32, name text 1024, counted bool, used u64) listing
+        / server:Swap(asleep bool) listing
+        / server:Encrypted(kind text 32) listing / server:Member(kind text 32) listing
+        / server:Empty listing / server:Unknown listing / server:Unread(reason text 1024) listing
+        / server:Mounted(at text 4096) listing / server:Swapping listing
+        / server:Under(device text 256) listing / server:Open(program text 256) listing
+        / server:Read listing
+        / server:Listed / server:Unlisted(reason text 1024)
+limit list 4
+pace list server 64
+cancel list client 0

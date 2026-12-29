@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: BUSL-1.1
+//! The marks by which each kind of thing is known, and disks that make no sense.
+
+use super::{Held, MIB};
+use crate::Holds;
+use crate::bytes::Bytes;
+use crate::holds;
+use crate::table::{self, Entry, Table};
+
+/// Four MiB with these bytes in these places.
+fn with(marks: &[(usize, &[u8])]) -> Held {
+    let mut bytes = vec![0; 4 * MIB as usize];
+    for (at, mark) in marks {
+        bytes[*at..][..mark.len()].copy_from_slice(mark);
+    }
+    Held::of(bytes)
+}
+
+fn found(marks: &[(usize, &[u8])]) -> Holds {
+    holds::read(&with(marks)).expect("read").0
+}
+
+fn named(kind: &str, name: &str, used: Option<u64>) -> Holds {
+    Holds::Filesystem {
+        kind: kind.to_owned(),
+        name: name.to_owned(),
+        used,
+    }
+}
+
+const RAID: [u8; 4] = [0xFC, 0x4E, 0x2B, 0xA9];
+
+/// The record of a RAID of version 1, that says that it is at `place`.
+fn raid(place: u64) -> Vec<u8> {
+    let mut record = vec![0; 256];
+    record[..4].copy_from_slice(&RAID);
+    record[4] = 1;
+    record[144..152].copy_from_slice(&(place / 512).to_le_bytes());
+    record
+}
+
+#[test]
+fn each_kind_of_thing_is_known_by_its_mark() {
+    assert_eq!(found(&[]), Holds::Empty);
+    assert_eq!(found(&[(100, b"x")]), Holds::Unknown);
+    assert_eq!(found(&[(4 * MIB as usize - 1, b"x")]), Holds::Unknown);
+    assert_eq!(
+        found(&[(0, b"LUKS\xBA\xBE")]),
+        Holds::Encrypted("luks".to_owned())
+    );
+    assert_eq!(
+        found(&[(3, b"-FVE-FS-")]),
+        Holds::Encrypted("bitlocker".to_owned())
+    );
+    for sector in 0..4 {
+        let marks: [(usize, &[u8]); 2] = [
+            (sector * 512, b"LABELONE"),
+            (sector * 512 + 24, b"LVM2 001"),
+        ];
+        assert_eq!(found(&marks), Holds::Member("lvm".to_owned()));
+        assert_eq!(found(&marks[..1]), Holds::Unknown);
+    }
+    assert_eq!(found(&[(3, b"EXFAT   ")]), named("exfat", "", None));
+    assert_eq!(
+        found(&[(0, b"XFSB"), (108, b"data")]),
+        named("xfs", "data", None)
+    );
+    let used = &5000_u64.to_le_bytes();
+    let btrfs: [(usize, &[u8]); 3] = [(65600, b"_BHRfS_M"), (65835, b"pool"), (65656, used)];
+    assert_eq!(found(&btrfs), named("btrfs", "pool", Some(5000)));
+    assert_eq!(
+        found(&[(32769, b"CD001"), (32808, b"INSTALLER   ")]),
+        named("iso9660", "INSTALLER", None)
+    );
+    let asleep = |asleep| Holds::Swap { asleep };
+    assert_eq!(found(&[(4086, b"SWAPSPACE2")]), asleep(false));
+    for mark in [b"S1SUSPEND", b"S2SUSPEND", b"ULSUSPEND"] {
+        assert_eq!(found(&[(4086, mark)]), asleep(true));
+    }
+}
+
+#[test]
+fn a_fat_filesystem_has_the_mark_of_a_first_sector_too() {
+    let fat = |label: &'static [u8]| [(82, &b"FAT32   "[..]), (71, label), (510, &[0x55, 0xAA])];
+    assert_eq!(found(&fat(b"STICK      ")), named("fat", "STICK", None));
+    assert_eq!(found(&fat(b"NO NAME    ")), named("fat", "", None));
+    assert_eq!(found(&fat(b"STICK      ")[..2]), Holds::Unknown);
+}
+
+#[test]
+fn an_ext_filesystem_is_told_by_what_it_can_do() {
+    let ext = |compatible: u8, incompatible: u8, read_only: u8| {
+        let ext: [(usize, &[u8]); 7] = [
+            (1024 + 56, &[0x53, 0xEF]),
+            (1024 + 92, &[compatible]),
+            (1024 + 96, &[incompatible]),
+            (1024 + 100, &[read_only]),
+            // 100 blocks of 4 KiB, of which 40 are free, and then what counts only with 64 bits.
+            (1024 + 4, &[100]),
+            (1024 + 12, &[40]),
+            (1024 + 24, &[2]),
+        ];
+        let high: [(usize, &[u8]); 1] = [(1024 + 336, &[1])];
+        found(&[&ext[..], &high].concat())
+    };
+    let small = Some(60 * 4096);
+    assert_eq!(ext(0, 0x02, 0x03), named("ext2", "", small));
+    assert_eq!(ext(0x04, 0x06, 0x07), named("ext3", "", small));
+    assert_eq!(ext(0x04, 0x42, 0), named("ext4", "", small));
+    assert_eq!(ext(0x04, 0x02, 0x08), named("ext4", "", small));
+    assert_eq!(
+        ext(0x04, 0xC2, 0),
+        named("ext4", "", Some(((1 << 32) + 60) * 4096))
+    );
+}
+
+#[test]
+fn numbers_that_make_no_sense_are_not_counted() {
+    let fewer: [(usize, &[u8]); 2] = [(1080, &[0x53, 0xEF]), (1024 + 12, &[40])];
+    assert_eq!(found(&fewer), named("ext2", "", None));
+    let blocks: [(usize, &[u8]); 3] = [
+        (1080, &[0x53, 0xEF]),
+        (1024 + 4, &[0xFF; 4]),
+        (1024 + 24, &[60]),
+    ];
+    assert_eq!(found(&blocks), named("ext2", "", None));
+}
+
+#[test]
+fn a_raid_is_known_by_a_record_in_any_of_its_places() {
+    let member = Holds::Member("raid".to_owned());
+    let end = 4 * MIB;
+    let filesystem: (usize, &[u8]) = (1080, &[0x53, 0xEF]);
+    for place in [0, 4096, end - 8192] {
+        let held = with(&[filesystem, (place as usize, &raid(place))]);
+        assert_eq!(holds::read(&held).expect("read").0, member, "{place}");
+        assert_eq!(
+            holds::whole(&held).expect("read").expect("a RAID").0,
+            member,
+            "{place}"
+        );
+        // One that is of a part, and by chance in this place of the disk.
+        let other = with(&[filesystem, (place as usize, &raid(place + 512))]);
+        assert_eq!(holds::whole(&other).expect("read"), None);
+    }
+    let older = with(&[filesystem, ((end - 65536) as usize, &RAID)]);
+    assert_eq!(holds::read(&older).expect("read").0, member);
+    assert_eq!(holds::whole(&older).expect("read"), None);
+    // The place where version 1 has it, by the older version.
+    let neither = with(&[filesystem, ((end - 8192) as usize, &RAID)]);
+    assert_eq!(holds::whole(&neither).expect("read"), None);
+}
+
+#[test]
+fn a_part_can_be_smaller_than_what_is_looked_at() {
+    for length in [0, 512, 4096, 65536, MIB as usize - 512, MIB as usize] {
+        let empty = Held::of(vec![0; length]);
+        assert_eq!(holds::read(&empty).expect("read").0, Holds::Empty);
+        assert_eq!(holds::whole(&empty).expect("read"), None);
+        assert_eq!(table::read(&empty, 512).expect("read"), Table::None);
+    }
+}
+
+#[test]
+fn an_end_that_can_not_be_read_hides_nothing_that_the_start_says() {
+    let mut held = with(&[(3, b"NTFS    ")]);
+    held.readable = MIB;
+    assert_eq!(holds::read(&held).expect("read").0, named("ntfs", "", None));
+}
+
+fn entry(start: u64, length: u64) -> Entry {
+    Entry {
+        number: 1,
+        name: String::new(),
+        start,
+        length,
+        marks: Vec::new(),
+    }
+}
+
+#[test]
+fn free_space_is_whole_mebibytes_that_no_part_has() {
+    let free = |parts: &[(u64, u64)], length: u64| {
+        let parts: Vec<_> = parts
+            .iter()
+            .map(|&(start, length)| entry(start, length))
+            .collect();
+        table::free(&parts, length)
+    };
+    let mib = MIB;
+    assert_eq!(free(&[], 10 * mib), [(mib, 8 * mib)]);
+    assert_eq!(free(&[], 10 * mib + 512), [(mib, 8 * mib)]);
+    assert_eq!(free(&[(mib, 8 * mib)], 10 * mib), []);
+    assert_eq!(
+        free(&[(2 * mib + 1, mib)], 10 * mib),
+        [(mib, mib), (4 * mib, 5 * mib)]
+    );
+    // One inside another, and one that goes on past the end.
+    assert_eq!(
+        free(&[(mib, 4 * mib), (2 * mib, mib)], 10 * mib),
+        [(5 * mib, 4 * mib)]
+    );
+    assert_eq!(free(&[(3 * mib, u64::MAX)], 10 * mib), [(mib, 2 * mib)]);
+    assert_eq!(free(&[], mib), []);
+    assert_eq!(free(&[], 0), []);
+}
+
+/// A GPT for sectors of `sector` bytes with one part, whose header and entries `change` can change before they are summed.
+fn gpt(sector: usize, change: impl Fn(&mut Vec<u8>, &mut Vec<u8>)) -> Held {
+    let mut entries = vec![0; 128 * 128];
+    entries[..16].fill(1);
+    entries[32..40].copy_from_slice(&256_u64.to_le_bytes());
+    entries[40..48].copy_from_slice(&511_u64.to_le_bytes());
+    let mut header = b"EFI PART\0\0\x01\0\x5C\0\0\0".to_vec();
+    header.resize(512, 0);
+    for (at, number) in [(24, 1_u64), (72, 2)] {
+        header[at..][..8].copy_from_slice(&number.to_le_bytes());
+    }
+    header[80] = 128;
+    header[84] = 128;
+    change(&mut header, &mut entries);
+    let sum = crc32fast::hash(&entries);
+    header[88..92].copy_from_slice(&sum.to_le_bytes());
+    let length = usize::from(header[12]) | usize::from(header[13]) << 8;
+    let sum = crc32fast::hash(&header[..length.min(512)]);
+    header[16..20].copy_from_slice(&sum.to_le_bytes());
+    with(&[
+        (450, &[0xEE]),
+        (510, &[0x55, 0xAA]),
+        (sector, &header),
+        (2 * sector, &entries),
+    ])
+}
+
+#[test]
+fn a_gpt_is_read_in_the_disk_s_own_sectors() {
+    for (sector, other) in [(512, 4096), (4096, 512)] {
+        let held = gpt(sector as usize, |_, _| {});
+        let Table::Gpt(parts) = table::read(&held, sector).expect("read") else {
+            panic!("{sector}")
+        };
+        assert_eq!(
+            (parts[0].start, parts[0].length),
+            (256 * sector, 256 * sector)
+        );
+        assert_eq!(
+            table::read(&held, other).expect("read"),
+            Table::Missized(sector)
+        );
+        // Without the sector that says that there is one, there is none.
+        let mut bytes = held.bytes;
+        bytes[450] = 0;
+        assert_eq!(
+            table::read(&Held::of(bytes), sector).expect("read"),
+            Table::None
+        );
+    }
+}
+
+#[test]
+fn a_gpt_that_makes_no_sense_is_none() {
+    let none = |change: &dyn Fn(&mut Vec<u8>, &mut Vec<u8>)| {
+        let held = gpt(512, change);
+        assert_eq!(table::read(&held, 512).expect("read"), Table::None);
+    };
+    none(&|header, _| header[0] = 0);
+    none(&|header, _| header[12] = 91);
+    none(&|header, _| (header[12], header[13]) = (1, 2));
+    none(&|header, _| header[24] = 2);
+    // Entries that are too small, too many, or not on the disk.
+    none(&|header, _| header[84] = 127);
+    none(&|header, _| header[82] = 1);
+    none(&|header, _| header[72..80].fill(0xFF));
+    none(&|header, _| header[74] = 1);
+}
+
+#[test]
+fn a_part_that_is_not_on_the_disk_is_left_out() {
+    let parts = |from: u64, to: u64| {
+        let held = gpt(512, |_, entries| {
+            entries[32..40].copy_from_slice(&from.to_le_bytes());
+            entries[40..48].copy_from_slice(&to.to_le_bytes());
+        });
+        let Table::Gpt(parts) = table::read(&held, 512).expect("read") else {
+            panic!("{from} {to}")
+        };
+        parts.len()
+    };
+    assert_eq!(parts(8191, 8191), 1);
+    assert_eq!(parts(8192, 8193), 0);
+    assert_eq!(parts(9, 8), 0);
+    assert_eq!(parts(0, u64::MAX), 0);
+    assert_eq!(parts(u64::MAX, u64::MAX), 0);
+}
+
+#[test]
+fn a_first_half_that_can_not_be_read_is_not_the_end() {
+    struct Bad(Held);
+    impl Bytes for Bad {
+        fn length(&self) -> u64 {
+            self.0.length()
+        }
+        fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<()> {
+            if at == 512 {
+                return Err(std::io::Error::other("a bad sector"));
+            }
+            self.0.read_at(into, at)
+        }
+    }
+    // The second half is a header in the last sector, whose entries here are the first half's.
+    let last = 4 * MIB / 512 - 1;
+    let second = gpt(512, |header, _| {
+        header[24..32].copy_from_slice(&last.to_le_bytes())
+    });
+    let mut bytes = second.bytes.clone();
+    bytes[(last * 512) as usize..].copy_from_slice(&second.bytes[512..1024]);
+    let Table::Gpt(parts) = table::read(&Bad(Held::of(bytes)), 512).expect("read") else {
+        panic!("none")
+    };
+    assert_eq!(parts.len(), 1);
+    let error = table::read(&Bad(gpt(512, |_, _| {})), 512).expect_err("neither half");
+    assert_eq!(error.to_string(), "a bad sector");
+}
+
+#[test]
+fn no_bytes_make_it_panic() {
+    // Bytes that are as good as random, and the same each time.
+    let mut state = 1_u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as u8
+    };
+    for round in 0..300 {
+        let mut held = gpt(512, |_, _| {});
+        for at in 0..256 {
+            // The first entry of the MBR, or of the GPT, and a superblock.
+            held.bytes[[446, 1024, 1024][round % 3] + at] = next();
+        }
+        held.bytes[510..512].copy_from_slice(&[0x55, 0xAA]);
+        for sector in [512, 4096] {
+            if let Table::Gpt(parts) | Table::Mbr(parts) = table::read(&held, sector).expect("read")
+            {
+                table::free(&parts, held.length());
+            }
+        }
+        holds::read(&held).expect("read");
+    }
+}

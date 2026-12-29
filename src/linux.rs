@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: BUSL-1.1
+//! The disks of a Linux computer: which there are and what has them in use from `/sys` and `/proc`, and what is on them
+//! from `/dev`.
+//!
+//! Every path is under a root, `/` on a computer, so that a test can make one up.
+
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use crate::bytes::Bytes;
+use crate::disk::Use;
+use crate::server::{Computer, Known, words};
+
+/// What a sector counts in `/sys/block`, whatever the disk's own are.
+const SECTOR: u64 = 512;
+
+/// The most that is told of what uses one disk or part. A folder that is mounted again for each of many containers is in use
+/// as many times.
+const USES: usize = 16;
+
+pub(crate) struct Linux {
+    root: PathBuf,
+}
+
+impl Linux {
+    pub(crate) fn at(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.root.join(path)
+    }
+
+    /// The text in a file, without the spaces around it; empty if it can't be read, as where a disk has none.
+    fn read(&self, path: &str) -> String {
+        let text = fs::read(self.path(path)).unwrap_or_default();
+        String::from_utf8_lossy(&text).trim().to_owned()
+    }
+
+    fn number(&self, path: &str) -> u64 {
+        self.read(path).parse().unwrap_or_default()
+    }
+
+    fn known(&self, name: &str, users: &[User]) -> Known {
+        let of = |what: &str| format!("sys/block/{name}/{what}");
+        let parts = names(&self.path(&of(""))).unwrap_or_default();
+        let parts = parts
+            .iter()
+            .filter(|part| self.path(&of(part)).join("partition").exists());
+        let parts = parts.map(|part| {
+            let start = self.number(&of(&format!("{part}/start"))) * SECTOR;
+            (start, self.uses(part, &of(part), users))
+        });
+        Known {
+            name: name.to_owned(),
+            model: self.read(&of("device/model")),
+            serial: self.serial(name),
+            attached: self.attached(name),
+            length: self.number(&of("size")) * SECTOR,
+            sector: match self.number(&of("queue/logical_block_size")) {
+                0 => SECTOR,
+                sector => sector,
+            },
+            removable: self.number(&of("removable")) == 1,
+            read_only: self.number(&of("ro")) == 1,
+            uses: self.uses(name, &of(""), users),
+            parts: parts.collect(),
+        }
+    }
+
+    /// The serial, from where each kind of disk has it.
+    fn serial(&self, name: &str) -> String {
+        let of = |what: &str| format!("sys/block/{name}/{what}");
+        for file in ["serial", "device/serial"] {
+            let serial = self.read(&of(file));
+            if !serial.is_empty() {
+                return serial;
+            }
+        }
+        // A page of SCSI's has four bytes before it.
+        let page = fs::read(self.path(&of("device/vpd_pg80"))).unwrap_or_default();
+        let serial = String::from_utf8_lossy(page.get(4..).unwrap_or_default());
+        let serial = serial.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        if !serial.is_empty() {
+            return serial.to_owned();
+        }
+        // The USB device that a disk is.
+        let device = fs::canonicalize(self.path(&of("device"))).unwrap_or_default();
+        let usb = device
+            .ancestors()
+            .find(|above| above.join("idVendor").exists());
+        let serial = usb.and_then(|usb| fs::read(usb.join("serial")).ok());
+        let serial = String::from_utf8_lossy(&serial.unwrap_or_default())
+            .trim()
+            .to_owned();
+        if serial.is_empty() {
+            self.read(&of("wwid"))
+        } else {
+            serial
+        }
+    }
+
+    /// What it is attached by: the last of these on the way to it, as a USB port is itself on a PCI bus.
+    fn attached(&self, name: &str) -> String {
+        let device = fs::canonicalize(self.path(&format!("sys/block/{name}/device")));
+        let device = device.unwrap_or_default();
+        let ways = device.iter().rev().filter_map(|step| {
+            let step = step.to_str()?;
+            let ways = ["usb", "nvme", "ata", "virtio", "mmc"];
+            let way = ways.iter().find(|way| {
+                let number = step.strip_prefix(**way).unwrap_or_default();
+                number.starts_with(|c: char| c.is_ascii_digit())
+            });
+            way.map(|way| (*way).to_owned())
+        });
+        ways.into_iter().next().unwrap_or_default()
+    }
+
+    /// What has a disk or a part in use, whose files are in `at`.
+    fn uses(&self, name: &str, at: &str, users: &[User]) -> Vec<Use> {
+        let numbers = self.read(&format!("{at}/dev"));
+        let device = format!("/dev/{name}");
+        let uses = users
+            .iter()
+            .filter(|user| user.device == device || user.device == numbers);
+        let mut uses: Vec<_> = uses.map(|user| user.by.clone()).collect();
+        for above in names(&self.path(&format!("{at}/holders"))).unwrap_or_default() {
+            // A device of the kernel's device mapper has a name that a person knows it by.
+            let called = self.read(&format!("sys/block/{above}/dm/name"));
+            uses.push(Use::Under(if called.is_empty() { above } else { called }));
+        }
+        uses.truncate(USES);
+        uses
+    }
+
+    /// Everything that has a device in use.
+    fn users(&self) -> Vec<User> {
+        let mut users = Vec::new();
+        let mut add = |device: &str, by| {
+            let user = User {
+                device: unescaped(device),
+                by,
+            };
+            if !users.contains(&user) {
+                users.push(user);
+            }
+        };
+        for line in self.read("proc/self/mountinfo").lines() {
+            // Its number, the one above it, the device's numbers, the folder that is mounted, and where. After a dash come the
+            // kind and the device.
+            let (before, after) = line.split_once(" - ").unwrap_or((line, ""));
+            let before: Vec<_> = before.split(' ').collect();
+            let [_, _, numbers, _, at, ..] = before[..] else {
+                continue;
+            };
+            let by = Use::Mounted(unescaped(at));
+            // Btrfs has numbers that are no device's.
+            if let Some(source) = after
+                .split(' ')
+                .nth(1)
+                .filter(|_| numbers.starts_with("0:"))
+            {
+                add(source, by);
+            } else {
+                add(numbers, by);
+            }
+        }
+        for line in self.read("proc/swaps").lines().skip(1) {
+            add(
+                line.split([' ', '\t']).next().unwrap_or_default(),
+                Use::Swap,
+            );
+        }
+        let own = std::process::id().to_string();
+        for process in names(&self.path("proc")).unwrap_or_default() {
+            if process.parse::<u32>().is_err() || process == own {
+                continue;
+            }
+            // A program can end meanwhile.
+            for open in names(&self.path(&format!("proc/{process}/fd"))).unwrap_or_default() {
+                let to = fs::read_link(self.path(&format!("proc/{process}/fd/{open}")));
+                if let Some(to) = to.ok().and_then(|to| to.to_str().map(str::to_owned))
+                    && to.starts_with("/dev/")
+                {
+                    add(&to, Use::Open(self.read(&format!("proc/{process}/comm"))));
+                }
+            }
+        }
+        users
+    }
+}
+
+/// Something that has a device in use, which it knows by a path or by its numbers.
+#[derive(PartialEq)]
+struct User {
+    device: String,
+    by: Use,
+}
+
+/// The names in a folder, in order.
+fn names(folder: &Path) -> io::Result<Vec<String>> {
+    let names =
+        fs::read_dir(folder)?.map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()));
+    let mut names = names.collect::<io::Result<Vec<_>>>()?;
+    names.sort();
+    Ok(names)
+}
+
+/// A path as the kernel lists it, with a space, a tab, a line feed and a backslash as a backslash and three octal digits.
+fn unescaped(path: &str) -> String {
+    let mut pieces = path.split('\\');
+    let mut whole = pieces.next().unwrap_or_default().as_bytes().to_vec();
+    for piece in pieces {
+        let digits = piece
+            .get(..3)
+            .and_then(|three| u8::from_str_radix(three, 8).ok());
+        match digits {
+            Some(byte) => {
+                whole.push(byte);
+                whole.extend_from_slice(&piece.as_bytes()[3..]);
+            }
+            None => whole.extend([b"\\", piece.as_bytes()].concat()),
+        }
+    }
+    String::from_utf8_lossy(&whole).into_owned()
+}
+
+impl Computer for Linux {
+    fn disks(&self) -> Result<Vec<Known>, String> {
+        let all = names(&self.path("sys/block")).map_err(|error| words(&error))?;
+        let users = self.users();
+        let disks = all.iter().filter(|name| {
+            let of = |what: &str| format!("sys/block/{name}/{what}");
+            // One with no device is made of others, or of memory or a file. A hidden one is a way to a disk that is listed too.
+            self.path(&of("device")).exists()
+                && self.number(&of("size")) > 0
+                && self.number(&of("hidden")) == 0
+        });
+        Ok(disks.map(|name| self.known(name, &users)).collect())
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn Bytes>> {
+        // The kernel has a slash in a name as an exclamation mark.
+        let file = File::open(self.path("dev").join(name.replace('!', "/")))?;
+        let length = self.number(&format!("sys/block/{name}/size")) * SECTOR;
+        Ok(Box::new(Opened { file, length }))
+    }
+}
+
+struct Opened {
+    file: File,
+    length: u64,
+}
+
+impl Bytes for Opened {
+    fn length(&self) -> u64 {
+        self.length
+    }
+
+    fn read_at(&self, into: &mut [u8], at: u64) -> io::Result<()> {
+        self.file.read_exact_at(into, at)
+    }
+}
