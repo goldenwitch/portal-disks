@@ -4,8 +4,12 @@ A library for seeing and changing another computer's disks. The two connect thro
 [Portal](https://github.com/goldenwitch/portal), so the other one needs no public address. It is made for applications that
 connect computers for their own reasons, such as [Portal Rescue](https://github.com/goldenwitch/portal-rescue).
 
-[`design`](design) says what the library is to do, and is ahead of what it can. [The journeys](design/README.md) are what
-people do with it, and how to tell that it worked.
+[`design`](design) says what the library is to do, and is ahead of what it can:
+
+- [The journeys](design/README.md): what people do with it, and how to tell that it worked.
+- [How it works](design/how-it-works.md): listings, changes, the journal and the rules.
+- [Walkthroughs](design/walkthroughs.md): what happens, step by step, in each thing that a person does.
+- [Vocabulary](design/vocabulary.md)
 
 ## Develop it
 
