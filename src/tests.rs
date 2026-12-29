@@ -11,10 +11,12 @@ use contracts_behaviors::testing::{idle, lose, sides_as, within};
 use contracts_behaviors::typed::stock;
 use contracts_portal::memory::Memory;
 
+mod cuts;
 #[cfg(target_os = "linux")]
 mod made;
 mod marks;
 mod over_a_portal;
+mod records;
 
 use crate::bytes::Bytes;
 use crate::client::{MESSAGES, TEXT};

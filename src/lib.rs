@@ -9,8 +9,11 @@
 mod bytes;
 mod client;
 mod disk;
+#[allow(dead_code)]
+mod engine;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod holds;
+mod journal;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -22,6 +25,7 @@ mod tests;
 
 pub use client::{Client, ClientBindings, ClientKinds, Listing, NotListed};
 pub use disk::{Disk, Etag, Has, Holds, Part, Space, Table, Use};
+pub use journal::{FolderJournal, Journal, Name};
 pub use server::{Server, ServerBindings};
 
 contracts_behaviors::include_contract!(disks);

@@ -19,8 +19,12 @@ all = "warn"
 # does: a rev here would be a source of its own, and two copies.
 contracts-behaviors = { git = "https://github.com/goldenwitch/portal-contracts", branch = "main" }
 crc32fast = "1"
+getrandom = "0.4"
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [build-dependencies]
 contracts-build = { git = "https://github.com/goldenwitch/portal-contracts", branch = "main" }
@@ -32,6 +36,10 @@ portal = { git = "https://github.com/goldenwitch/portal", branch = "main", featu
 portal-dropspot = { git = "https://github.com/goldenwitch/portal", branch = "main", features = ["testing"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "sync", "test-util", "time"] }
+
+# The tests go through many megabytes, and take a tenth of the time so.
+[profile.test]
+opt-level = 1
 
 # Mutation testing builds the tests once for each mutant (ci/mutants.sh): without debug information, each links less.
 [profile.mutants]
