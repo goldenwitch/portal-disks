@@ -5,6 +5,7 @@ use std::io;
 
 use crate::bytes::{Bytes, u16_at, u32_at, u64_at};
 use crate::disk::Holds;
+use crate::engine::noted;
 
 const MIB: u64 = 1 << 20;
 
@@ -21,6 +22,9 @@ pub(crate) fn read(bytes: &dyn Bytes) -> io::Result<Found> {
     // What is shorter reads as zeros.
     start.resize(2 * MIB as usize, 0);
     // A RAID or an encryption can hold a filesystem whose marks show too, so those are looked for first.
+    if let Some(name) = noted(&start) {
+        return Ok((Holds::CutOff(name), Vec::new()));
+    }
     if let Some(found) = wrapped(&start) {
         return Ok(found);
     }

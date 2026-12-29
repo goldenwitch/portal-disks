@@ -32,6 +32,8 @@ python3 model/change.py
 ci/spdx.sh
 ```
 
+`bench/linux.py` boots virtual machines, changes their disks, and stops some dead in the middle of a change. It says what it needs.
+
 CI runs these on Linux and Windows. For the lines that a pull request changes, it also runs
 [cargo-mutants](https://mutants.rs), which breaks the library in small ways, each of which has to make a test fail.
 

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BUSL-1.1
 //! What a listing says of a disk.
 
+use crate::journal::Name;
+
 /// A disk of the server's, as it was when the server read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Disk {
@@ -23,6 +25,8 @@ pub struct Disk {
     pub also: Option<Holds>,
     /// What has the disk itself in use. A part's is with the part.
     pub uses: Vec<Use>,
+    /// Why the server's application lets no one change the disk, if it doesn't.
+    pub protected: Option<String>,
     pub etag: Etag,
 }
 
@@ -67,6 +71,8 @@ pub struct Part {
     pub length: u64,
     pub holds: Holds,
     pub uses: Vec<Use>,
+    /// Why the server's application lets no one change the part, if it doesn't.
+    pub protected: Option<String>,
 }
 
 /// What is on a part, or on a disk with no table.
@@ -86,6 +92,8 @@ pub enum Holds {
     Encrypted(String),
     /// A part of a `raid` or of an `lvm`, whose other parts can be on other disks.
     Member(String),
+    /// A change to it was cut off, which has this name. It has to be finished or reversed, or it can only be erased.
+    CutOff(Name),
     /// Nothing is at its start or its end.
     Empty,
     /// Something that the server doesn't know.

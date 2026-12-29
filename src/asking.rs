@@ -209,7 +209,8 @@ pub enum Said {
         done: u64,
         of: Option<u64>,
     },
-    /// The server wants the disk image, from this place in it on. The application gives it by [`Changing::feed`].
+    /// The server wants the disk image, from this place in it to its end. It says so once, and the application gives it by
+    /// [`Changing::feed`].
     Wants {
         from: u64,
     },
@@ -223,6 +224,8 @@ pub struct Changing<S: Session> {
     said: Awaited<change::Received>,
     id: ConversationId,
     over: Arc<AtomicBool>,
+    /// Where the disk image was wanted from.
+    wanted: u64,
 }
 
 impl<S: Session> Drop for Changing<S> {
@@ -242,17 +245,12 @@ pub struct Known {
 }
 
 /// Where a change is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Is {
     UnderWay,
     /// It is done or not done. The journal has it until the application forgets it.
     Over,
-    /// See [`CutOff`].
-    CutOff {
-        reversible: bool,
-        written: u64,
-        most: u64,
-    },
+    CutOff(CutOff),
 }
 
 impl<S: Session> Client<S> {
@@ -290,7 +288,7 @@ impl<S: Session> Client<S> {
     ) -> Result<Changing<S>, NotAnswered> {
         let (target, change) = (target.to_bytes(), change.to_bytes());
         if target.len() > 1024 || change.len() > 1024 {
-            return Err(NotAnswered::Refused(Why::NoRoom));
+            return Err(NotAnswered::Refused(Why::TooLong));
         }
         self.changing(
             name,
@@ -303,7 +301,8 @@ impl<S: Session> Client<S> {
         .await
     }
 
-    /// Has a change that was cut off finished.
+    /// Has a change that was cut off finished. A disk image is then wanted from where it stopped, and the application makes sure that it
+    /// is the same one.
     ///
     /// # Errors
     ///
@@ -314,6 +313,25 @@ impl<S: Session> Client<S> {
             disks::Resume {
                 name: name.0,
                 finish: true,
+                check: false,
+            },
+        )
+        .await
+    }
+
+    /// Has a disk image that was cut off finished, where the application can't tell whether it still has the same one. It is wanted from
+    /// its start, and is cut off again, as [`Why::OtherImage`], if what the disk has already is another.
+    ///
+    /// # Errors
+    ///
+    /// It can't be asked for.
+    pub async fn finish_the_same(&self, name: Name) -> Result<Changing<S>, NotAnswered> {
+        self.changing(
+            name,
+            disks::Resume {
+                name: name.0,
+                finish: true,
+                check: true,
             },
         )
         .await
@@ -330,6 +348,7 @@ impl<S: Session> Client<S> {
             disks::Resume {
                 name: name.0,
                 finish: false,
+                check: false,
             },
         )
         .await
@@ -358,6 +377,7 @@ impl<S: Session> Client<S> {
             said,
             id,
             over: Arc::default(),
+            wanted: 0,
         })
     }
 
@@ -426,11 +446,13 @@ impl<S: Session> Client<S> {
                     read(it.name, &it.target, &it.change, Is::Over)?
                 }
                 Next::Received(changes::Received::WasCutOff(it)) => {
-                    let is = Is::CutOff {
+                    let why = why(it.why, &it.text, it.at)?;
+                    let is = Is::CutOff(CutOff {
+                        why,
                         reversible: it.reversible,
                         written: it.written,
                         most: it.most,
-                    };
+                    });
                     read(it.name, &it.target, &it.change, is)?
                 }
                 Next::Received(changes::Received::Told) => return Ok(known),
@@ -470,11 +492,15 @@ impl<S: Session> Changing<S> {
                     of: Some(it.of).filter(|&of| of > 0),
                 });
             }
-            change::Received::Wants(it) => return Ok(Said::Wants { from: it.from }),
+            change::Received::Wants(it) => {
+                self.wanted = it.from;
+                return Ok(Said::Wants { from: it.from });
+            }
             change::Received::Done(it) => Ok(Outcome::Done {
                 windows_checks: it.windows_checks,
                 restart: it.restart,
             }),
+            change::Received::NotKnown(it) => why(it.why, &it.text, it.at).map(Outcome::NotKnown),
             change::Received::NotDone(it) => why(it.why, &it.text, it.at).map(Outcome::NotDone),
             change::Received::CutOff(it) => why(it.why, &it.text, it.at).map(|why| {
                 Outcome::CutOff(CutOff {
@@ -490,7 +516,7 @@ impl<S: Session> Changing<S> {
         outcome.map(Said::Over)
     }
 
-    /// Waits for the outcome, and passes over all else.
+    /// Waits for the outcome, and passes over all else. That is not for a disk image, which has to be given before there is one.
     ///
     /// # Errors
     ///
@@ -510,7 +536,10 @@ impl<S: Session> Changing<S> {
     /// It can't be begun.
     pub async fn feed(&self) -> Result<Feeding, NotAnswered> {
         let (pieces, taken) = mpsc::channel(1);
-        let asked = disks::Image { name: self.name.0 };
+        let asked = disks::Image {
+            name: self.name.0,
+            from: self.wanted,
+        };
         let said = self
             .kinds
             .image

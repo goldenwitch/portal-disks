@@ -81,6 +81,23 @@ pub(crate) trait Computer: Send + Sync + 'static {
     fn take_up(&self, name: &str) -> bool;
 }
 
+impl Disk {
+    /// Has the application say what it protects.
+    fn protect(&mut self, protects: &Protects) {
+        let of = |disk: &Disk, part| protects(disk, part);
+        let whys: Vec<_> = self.parts().map(|part| of(self, Some(part))).collect();
+        let why = of(self, None);
+        if let Has::Parts(_, spaces) = &mut self.has {
+            let parts = spaces.iter_mut().filter_map(|space| match space {
+                Space::Part(part) => Some(part),
+                Space::Free { .. } => None,
+            });
+            parts.zip(whys).for_each(|(part, why)| part.protected = why);
+        }
+        self.protected = why;
+    }
+}
+
 /// A disk as a listing has it.
 pub(crate) fn listed(computer: &dyn Computer, known: Known) -> Disk {
     let unread = known.clone();
@@ -143,6 +160,18 @@ impl Server {
     #[must_use]
     pub fn holding(self, most: u64) -> Self {
         Self::with(self.computer, self.protects, most, self.among)
+    }
+
+    /// Has files that are used as disks, by loop devices, listed and changed too, which an application can be tried on. This is for before
+    /// the first session.
+    #[must_use]
+    pub fn with_loops(self) -> Self {
+        Self::with(
+            Arc::new(crate::linux::Linux::with_loops()),
+            self.protects,
+            self.most,
+            self.among,
+        )
     }
 
     /// Attaches the journal, in place of any before it. No change is made without one.
@@ -276,7 +305,9 @@ impl Server {
         let read = tokio::time::timeout(PATIENCE, read).await;
         let read = read.unwrap_or_else(|_| Err("it doesn't answer".to_owned()));
         let looked = read.unwrap_or_else(|why| Looked::unread(known, why));
-        disk(looked)
+        let mut disk = disk(looked);
+        disk.protect(&self.protects);
+        disk
     }
 }
 
@@ -368,6 +399,7 @@ fn look(computer: &dyn Computer, mut known: Known) -> Result<Looked, String> {
             length: entry.length,
             holds: found,
             uses: uses.map(|part| part.uses.clone()).unwrap_or_default(),
+            protected: None,
         };
         spaces.push((entry.start, Space::Part(part)));
     }
@@ -449,6 +481,7 @@ fn disk(looked: Looked) -> Disk {
         has,
         also,
         uses,
+        protected: None,
         etag: Etag([0; 32]),
     };
     disk.etag = etag(&disk, &marks);
@@ -530,6 +563,15 @@ fn said(disk: Disk) -> Vec<list::Listing> {
         }
     };
     said.extend(uses(disk.uses));
+    let protected = |why: Option<String>| {
+        why.map(|why| {
+            disks::Protected {
+                reason: cut(&why, 1024),
+            }
+            .into()
+        })
+    };
+    said.extend(protected(disk.protected));
     for space in spaces {
         match space {
             Space::Free { start, length } => said.push(disks::Free { start, length }.into()),
@@ -547,6 +589,7 @@ fn said(disk: Disk) -> Vec<list::Listing> {
                 );
                 said.push(holding(part.holds));
                 said.extend(uses(part.uses));
+                said.extend(protected(part.protected));
             }
         }
     }
@@ -572,6 +615,7 @@ fn holding(holds: Holds) -> list::Listing {
             kind: cut(&kind, 32),
         }
         .into(),
+        Holds::CutOff(name) => disks::Noted { change: name.0 }.into(),
         Holds::Empty => list::Listing::Empty,
         Holds::Unknown => list::Listing::Unknown,
         Holds::Unread(why) => disks::Unread {

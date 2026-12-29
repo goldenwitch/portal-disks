@@ -27,6 +27,10 @@ pub(crate) trait Device: Bytes + Send + Sync {
     fn keep(&self) -> io::Result<()>;
     /// Reads from the disk itself, and not from the system's memory.
     fn read_back(&self, into: &mut [u8], at: u64) -> io::Result<()>;
+    /// Has the system forget what it read, which can be from before something else wrote to it.
+    fn forget(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// What is in a place on the disk, before the change and after it. A place starts at a sector and has whole ones.
@@ -79,6 +83,8 @@ pub(crate) enum Record {
     Done(Vec<u8>),
     /// And why.
     NotDone(Vec<u8>),
+    /// Why it went no further, for now.
+    Stopped(Vec<u8>),
 }
 
 /// Why a change went no further.
@@ -424,6 +430,21 @@ impl<'a> Erasing<'a> {
     }
 }
 
+/// Checks that nothing else wrote in the note's place.
+pub(crate) fn belongs_there(
+    disk: &dyn Device,
+    name: Name,
+    from: u64,
+    belongs: &[u8],
+) -> Result<(), Stopped> {
+    let piece = Piece {
+        at: from,
+        old: belongs.to_vec(),
+        new: belongs.to_vec(),
+    };
+    piece.undisturbed(disk, &note(name, belongs.len()))
+}
+
 /// Writes what belongs in the note's place, and reads it back.
 pub(crate) fn belong(disk: &dyn Device, from: u64, belongs: &[u8]) -> Result<(), Stopped> {
     disk.keep().map_err(at(from))?;
@@ -536,6 +557,10 @@ impl Record {
                 to.push(8);
                 bytes(&mut to, why);
             }
+            Self::Stopped(why) => {
+                to.push(10);
+                bytes(&mut to, why);
+            }
             Self::First(first) => {
                 to.push(9);
                 bytes(&mut to, first);
@@ -573,6 +598,7 @@ impl Record {
             7 => Self::Done(fields.bytes()?),
             8 => Self::NotDone(fields.bytes()?),
             9 => Self::First(fields.bytes()?),
+            10 => Self::Stopped(fields.bytes()?),
             _ => return None,
         };
         fields.0.is_empty().then_some(record)
@@ -611,7 +637,11 @@ impl State {
     pub(crate) fn of(records: &[Vec<u8>]) -> Option<Self> {
         let mut state = None;
         for record in records {
-            state = Some(match (state, Record::from_bytes(record)?) {
+            let record = Record::from_bytes(record)?;
+            if matches!(record, Record::Stopped(_)) {
+                continue;
+            }
+            state = Some(match (state, record) {
                 // The first one can have been added twice, if the journal's answer was lost.
                 (None | Some(Self::Begun { .. }), Record::Begun(asked)) => Self::Begun { asked },
                 (
@@ -694,6 +724,11 @@ impl State {
 }
 
 impl Record {
+    /// Whether bytes are of a record that is a change's first.
+    pub(crate) fn is_first(bytes: &[u8]) -> bool {
+        matches!(bytes.first(), Some(1 | 3))
+    }
+
     fn is_end(&self) -> bool {
         matches!(self, Self::Done(_) | Self::NotDone(_))
     }

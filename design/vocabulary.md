@@ -18,7 +18,7 @@ Files'](https://github.com/goldenwitch/portal-files/blob/main/design/vocabulary.
   its **sleep**.
 - **Protected**: said by the server's application not to be for changing.
 - **Change**: one thing that is asked for to one disk: a part made, deleted, resized or formatted, a disk formatted, a
-  disk image written, or a sleep discarded.
+  disk image written, a filesystem mended, or a sleep discarded.
 - **Block**: 4,096 bytes of a disk, at a multiple of that.
 - **Held back**: written by a tool to a place where the old filesystem has something, and kept in memory, not yet
   written to the disk.
@@ -29,6 +29,6 @@ Files'](https://github.com/goldenwitch/portal-files/blob/main/design/vocabulary.
 - **Journal**: the record of the changes that aren't over.
 - **Cut off**: stopped where it has to be finished or reversed: once the journal has the blocks for the last step, or
   once something was erased.
-- **Outcome**: what came of a change: done, not done, or cut off.
+- **Outcome**: what came of a change: done, not done, cut off, or not known, where the journal can't be read.
 - **Finish**, **reverse** and **forget**: to bring a change that was cut off to its end, to put back what was there,
   and to erase the record of it.

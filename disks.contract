@@ -19,6 +19,9 @@
 # Member have the kind, the second being of a RAID or of LVM. Empty says that nothing is at its start or its end, Unknown that
 # something is and the server doesn't know what, and Unread that it couldn't be read.
 #
+# What was cut off as it was changed has the note of that, and Noted gives the name of the change. Protected says why the server's
+# application lets no one change the disk or the part.
+#
 # What has it in use comes after that: Mounted says where, Swapping that it is used as swap, Under names a device that is
 # built on it, Open a program that has it open, and Held says that something has it that the server can't name.
 kind list = client:List listing
@@ -33,6 +36,7 @@ listing = server:Disk(name text 256, model text 256, serial text 256, attached t
         / server:Empty listing / server:Unknown listing / server:Unread(reason text 1024) listing
         / server:Mounted(at text 4096) listing / server:Swapping listing
         / server:Under(device text 256) listing / server:Open(program text 256) listing / server:Held listing
+        / server:Noted(change exact 16) listing / server:Protected(reason text 1024) listing
         / server:Read listing
         / server:Listed / server:Unlisted(reason text 1024)
 limit list 4
@@ -47,24 +51,26 @@ limit range 2
 cancel range client 0
 
 # Makes a change, by a name of 16 random bytes that the client gives it. A name that the server knows is the same change, and
-# isn't begun again. Resume goes on with one that was cut off: finish says whether to its end or back. Await asks for one that is under way or
+# isn't begun again. Resume goes on with one that was cut off: finish says whether to its end or back,
+# and check that a disk image is wanted from its start, to see that it is the same one. Await asks for one that is under way or
 # over.
 #
 # Far says how many bytes are done and of how many, which is 0 if that isn't known. Wants says from where on the server wants a disk image, and the client then opens an
 # image. Then it says what came of the change. CutOff says how much of a disk image is there, and how much was written over
 # at most. NoChange says that the server knows none by that name.
 kind change = client:Make(name exact 16, target bytes 1024, change bytes 1024) changing
-            / client:Resume(name exact 16, finish bool) changing / client:Await(name exact 16) changing
+            / client:Resume(name exact 16, finish bool, check bool) changing / client:Await(name exact 16) changing
 changing = server:Far(done u64, of u64) changing / server:Wants(from u64) changing
          / server:Done(windows_checks bool, restart bool) / server:NotDone(why u64, text text 4096, at u64)
+         / server:NotKnown(why u64, text text 4096, at u64)
          / server:CutOff(reversible bool, written u64, most u64, why u64, text text 4096, at u64) / server:NoChange
 limit change 4
 pace change server 8
 cancel change client 0
 
-# The bytes of a disk image, for the change of that name, from where the server wants them on. All says that this was all of it. Enough says that the
+# The bytes of a disk image, for the change of that name, from this place in it on, which is where the server wants them. All says that this was all of it. Enough says that the
 # server takes no more.
-kind image = client:Image(name exact 16) sending
+kind image = client:Image(name exact 16, from u64) sending
 sending = client:Bytes(bytes bytes 65536) sending / client:All sent
 sent = server:Enough
 limit image 2
@@ -81,7 +87,8 @@ limit settle 1
 kind changes = client:Changes telling
 telling = server:UnderWay(name exact 16, target bytes 1024, change bytes 1024) telling
         / server:Over(name exact 16, target bytes 1024, change bytes 1024) telling
-        / server:WasCutOff(name exact 16, target bytes 1024, change bytes 1024, reversible bool, written u64, most u64) telling
+        / server:WasCutOff(name exact 16, target bytes 1024, change bytes 1024, reversible bool, written u64, most u64,
+                           why u64, text text 4096, at u64) telling
         / server:Told / server:Untold(why u64, text text 4096, at u64)
 limit changes 2
 pace changes server 16

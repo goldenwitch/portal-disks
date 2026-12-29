@@ -34,6 +34,8 @@ pub enum Change {
     },
     /// Discards what a system that is asleep left on a part, so that it starts anew.
     Discard { number: u64 },
+    /// Mends an ext2, ext3 or ext4 filesystem that wasn't closed properly, as Linux does at a start.
+    Mend { number: u64 },
 }
 
 /// A filesystem that the library makes.
@@ -54,6 +56,13 @@ pub struct Target {
 }
 
 impl Disk {
+    /// Whether this is the disk that `target` was, however it was changed since. Another of the same model, serial and size can't be told from
+    /// it.
+    #[must_use]
+    pub fn is(&self, target: &Target) -> bool {
+        (&self.model, &self.serial, self.length) == (&target.model, &target.serial, target.length)
+    }
+
     /// This disk, to ask for a change to it. If it is another by then, the change isn't made.
     #[must_use]
     pub fn target(&self) -> Target {
@@ -107,9 +116,10 @@ impl Disk {
     #[must_use]
     pub fn erased_by(&self, change: &Change) -> (Vec<&Part>, bool) {
         match change {
-            Change::Make { .. } | Change::Resize { .. } | Change::Discard { .. } => {
-                (Vec::new(), false)
-            }
+            Change::Make { .. }
+            | Change::Resize { .. }
+            | Change::Discard { .. }
+            | Change::Mend { .. } => (Vec::new(), false),
             Change::Delete { number }
             | Change::Format {
                 number: Some(number),
@@ -134,6 +144,17 @@ impl Disk {
         if self.read_only {
             return Err(Why::ReadOnly);
         }
+        if let Some(why) = &self.protected {
+            return Err(Why::Protected(why.clone()));
+        }
+        let long = match change {
+            Change::Make { name, .. } | Change::Format { name, .. } => name.len(),
+            Change::Image { mark, .. } => mark.len(),
+            _ => 0,
+        };
+        if long > Change::TEXT {
+            return Err(Why::TooLong);
+        }
         let whole = matches!(
             change,
             Change::Format { number: None, .. } | Change::Image { number: None, .. }
@@ -146,6 +167,9 @@ impl Disk {
                 .chain(self.parts().flat_map(|part| &part.uses));
             if let Some(by) = uses.next() {
                 return Err(Why::InUse(by.clone()));
+            }
+            if let Some(why) = self.parts().find_map(|part| part.protected.clone()) {
+                return Err(Why::Protected(why));
             }
             return self.fits(change, self.length);
         }
@@ -163,12 +187,16 @@ impl Disk {
             }
             Change::Delete { number }
             | Change::Resize { number, .. }
-            | Change::Discard { number } => *number,
+            | Change::Discard { number }
+            | Change::Mend { number } => *number,
             Change::Format { number, .. } | Change::Image { number, .. } => {
                 number.unwrap_or_default()
             }
         };
         let part = self.part(number).ok_or(Why::NoPart)?;
+        if let Some(why) = &part.protected {
+            return Err(Why::Protected(why.clone()));
+        }
         if let Some(by) = part.uses.first() {
             return Err(Why::InUse(by.clone()));
         }
@@ -199,6 +227,10 @@ impl Disk {
                     room
                 }
             }
+            Change::Mend { .. } => match &part.holds {
+                Holds::Filesystem { kind, .. } if kind.starts_with("ext") => Ok(()),
+                _ => Err(Why::NotMendable),
+            },
             Change::Discard { .. } => match &part.holds {
                 Holds::Swap { asleep: true } => Ok(()),
                 // The server looks whether a Windows is.
@@ -260,6 +292,17 @@ pub enum Why {
     Protected(String),
     /// Two disks there have the same model, serial and size.
     Twins,
+    /// What was there is gone, so it can only be finished.
+    NotReversible,
+    /// The filesystem wasn't closed properly, and has to be mended first, by [`Change::Mend`]. A system that is asleep can have it in use, where
+    /// the server can't tell.
+    Unclosed,
+    /// It isn't an ext filesystem.
+    NotMendable,
+    /// The table isn't laid out as the library writes one, and something would be lost.
+    OddTable,
+    /// A name or a mark is too long.
+    TooLong,
     /// A system is asleep on the disk.
     Asleep,
     /// No system is asleep on that part.
@@ -321,6 +364,17 @@ impl fmt::Display for Why {
             },
             Self::Protected(why) => f.write_str(why),
             Self::Twins => f.write_str("another disk there has the same model, serial and size"),
+            Self::NotReversible => {
+                f.write_str("what was there is gone, so it can only be finished")
+            }
+            Self::TooLong => f.write_str("the name or the mark is too long"),
+            Self::Unclosed => {
+                f.write_str("the filesystem wasn't closed properly, and has to be mended first")
+            }
+            Self::NotMendable => f.write_str("only an ext filesystem can be mended"),
+            Self::OddTable => {
+                f.write_str("the table is laid out in a way that this can't change without loss")
+            }
             Self::Asleep => f.write_str(
                 "a system is asleep on the disk, and has to be started or have its sleep discarded",
             ),
@@ -369,6 +423,8 @@ pub enum Outcome {
     },
     /// The disk has what it had.
     NotDone(Why),
+    /// The journal can't be read, and why. The change can have been begun before, so it is asked for again once there is a journal.
+    NotKnown(Why),
     /// It has to be finished, reversed or forgotten.
     CutOff(CutOff),
 }
@@ -487,6 +543,11 @@ impl Change {
                     .for_each(|value| number(&mut to, value));
                 field(&mut to, mark);
             }
+            Self::Mend { number: part } => {
+                [7, *part]
+                    .into_iter()
+                    .for_each(|value| number(&mut to, value));
+            }
             Self::Discard { number: part } => {
                 [6, *part]
                     .into_iter()
@@ -526,6 +587,9 @@ impl Change {
             6 => Self::Discard {
                 number: from.number()?,
             },
+            7 => Self::Mend {
+                number: from.number()?,
+            },
             _ => return None,
         };
         let short = match &change {
@@ -538,6 +602,22 @@ impl Change {
 }
 
 impl Target {
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    #[must_use]
+    pub fn serial(&self) -> &str {
+        &self.serial
+    }
+
+    /// In bytes.
+    #[must_use]
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut to = Vec::new();
         field(&mut to, self.model.as_bytes());
@@ -593,6 +673,11 @@ impl Why {
             Self::Missized => plain(27),
             Self::Missing(tool) => (28, tool.clone(), 0),
             Self::Tool(said) => (29, said.clone(), 0),
+            Self::NotReversible => plain(30),
+            Self::TooLong => plain(31),
+            Self::Unclosed => plain(32),
+            Self::NotMendable => plain(33),
+            Self::OddTable => plain(34),
         }
     }
 
@@ -627,6 +712,11 @@ impl Why {
             27 => Self::Missized,
             28 => Self::Missing(text),
             29 => Self::Tool(text),
+            30 => Self::NotReversible,
+            31 => Self::TooLong,
+            32 => Self::Unclosed,
+            33 => Self::NotMendable,
+            34 => Self::OddTable,
             _ => return None,
         })
     }

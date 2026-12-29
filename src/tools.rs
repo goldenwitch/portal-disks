@@ -212,11 +212,14 @@ impl Format {
     }
 
     /// Whether Windows is asleep on an NTFS filesystem.
-    pub(crate) fn is_asleep(file: &Path, stop: &AtomicBool) -> bool {
-        matches!(
-            run("ntfs-3g.probe", &["--readwrite"], file, stop),
-            Err((Some(14), _))
-        )
+    pub(crate) fn is_asleep(file: &Path, stop: &AtomicBool) -> Result<bool, Refused> {
+        match run("ntfs-3g.probe", &["--readwrite"], file, stop) {
+            Err((Some(14), _)) => Ok(true),
+            // It isn't NTFS, is damaged, or wasn't closed properly.
+            Ok(_) | Err((Some(12 | 13 | 15), _)) => Ok(false),
+            // Without an answer, it can be.
+            Err((_, refused)) => Err(refused),
+        }
     }
 
     /// Has a Windows that is asleep start anew: applies the filesystem's log, and clears the start of the file that has

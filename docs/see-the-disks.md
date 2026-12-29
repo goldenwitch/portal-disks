@@ -82,6 +82,7 @@ fn called(holds: &Holds) -> String {
         Holds::Swap { asleep: false } => "swap".to_owned(),
         Holds::Encrypted(kind) => format!("encrypted with {kind}"),
         Holds::Member(kind) => format!("part of a {kind}"),
+        Holds::CutOff(change) => format!("cut off by change {change}"),
         Holds::Empty => "empty".to_owned(),
         Holds::Unknown => "something unknown".to_owned(),
         Holds::Unread(why) => format!("couldn't be read: {why}"),
@@ -113,6 +114,7 @@ What a disk or a part `holds` is told by the marks that each kind of thing has:
 | `Swap` | Linux's. `asleep` says that a Linux left its memory there, to go on from. |
 | `Encrypted` | `luks` or `bitlocker`. |
 | `Member` | Part of a `raid`, of Linux's own kind, or of an `lvm`. Where the whole disk also has the mark of one, or of an encryption, the disk's `also` says so beside its parts. An old mark can be left from before the disk was divided, so a person has to decide which counts. |
+| `CutOff` | A change to it was cut off, which has this name. |
 | `Empty` | The first two MiB of it and the last are zeros. What is between isn't looked at. |
 | `Unknown` | There is something, of no kind that the library knows. |
 | `Unread` | It couldn't be read, and why. The server waits 20 seconds for a disk. |
@@ -130,7 +132,8 @@ What has a disk or a part in use is one of these, up to 16 for each:
 | `Open` | This program has it open. |
 | `Held` | Something that the server can't name, such as a filesystem that is mounted for another container alone. |
 
-A Windows that is asleep isn't told of.
+`protected` says why the server's application lets no one change a disk or a part. A Windows that is asleep isn't told
+of, and a change to its disk is refused.
 
 ## When there is no list
 

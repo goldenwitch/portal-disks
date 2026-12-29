@@ -38,8 +38,7 @@ and the library is what it calls.
 
 1. The person chooses a part. The application asks how small it can be.
 2. The server has the filesystem's tool look, and answers. The person chooses a size that leaves the room they want.
-3. The application asks for the resize. If an ext4 filesystem wasn't closed properly, the server first mends it, as
-   Linux does at a start. That is a change of its own, with its own record, and stays done if the resize is not.
+3. The application asks for the resize.
 4. The tool moves what is past the new end, in the view. Then comes the last step: the filesystem's blocks and the
    table.
 5. The space after the part is free.
@@ -47,6 +46,8 @@ and the library is what it calls.
 - **Windows is asleep:** after an ordinary shutdown, Windows can have left its memory on the disk, to start faster.
   The person is told to start Windows, and to choose *Restart* there, and not *Shut down*. If Windows doesn't start,
   or they don't want to, they can [discard its sleep](#discard-a-sleep).
+- **An ext4 filesystem wasn't closed properly:** the person is asked whether to mend it first, which is a change of
+  its own. A Linux that is asleep where the server can't tell would damage it when it wakes.
 - **Windows has to check the disk:** it was resized since Windows last ran, or Windows was cut off. The person is told
   to start Windows once.
 - **It is encrypted:** the person is told to turn the encryption off in the system that has it, and that the part can

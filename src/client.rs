@@ -204,6 +204,7 @@ impl<S: Session> Listing<S> {
                     has: Has::Whole(Holds::Unknown),
                     also: None,
                     uses: Vec::new(),
+                    protected: None,
                     etag: Etag(it.etag),
                 };
                 self.disk = Some(Coming {
@@ -258,6 +259,7 @@ impl Coming {
                     length: it.length,
                     holds: Holds::Unknown,
                     uses: Vec::new(),
+                    protected: None,
                 }))?;
                 self.told = false;
                 return Some(());
@@ -275,6 +277,19 @@ impl Coming {
             Said::Swap(it) => Holds::Swap { asleep: it.asleep },
             Said::Encrypted(it) => Holds::Encrypted(shown(&it.kind)),
             Said::Member(it) => Holds::Member(shown(&it.kind)),
+            Said::Noted(it) => Holds::CutOff(Name(it.change)),
+            Said::Protected(it) => {
+                if !self.told {
+                    return None;
+                }
+                self.since = true;
+                let why = Some(shown(&it.reason));
+                match self.last() {
+                    Some(part) => part.protected = why,
+                    None => self.disk.protected = why,
+                }
+                return Some(());
+            }
             Said::Empty => Holds::Empty,
             Said::Unknown => Holds::Unknown,
             Said::Unread(it) => Holds::Unread(shown(&it.reason)),
@@ -352,6 +367,7 @@ pub(crate) fn text(said: &list::Received) -> usize {
         Said::Encrypted(it) => it.kind.len(),
         Said::Member(it) => it.kind.len(),
         Said::Unread(it) => it.reason.len(),
+        Said::Protected(it) => it.reason.len(),
         Said::Mounted(it) => it.at.len(),
         Said::Under(it) => it.device.len(),
         Said::Open(it) => it.program.len(),

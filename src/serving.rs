@@ -3,7 +3,7 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use contracts_behaviors::typed::{Answer, Awaited, End, Given, Next, Source, stock};
@@ -59,22 +59,36 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
         }),
         erase: erase::Server::new(),
         image: image::Server::new(image::ServerSources {
-            context: move |asked: &disks::Image| Taking {
-                work: taking.work(Name(asked.name)),
-                all: AtomicBool::new(false),
+            context: move |asked: &disks::Image| {
+                let work = taking.work(Name(asked.name));
+                let feed = work
+                    .as_ref()
+                    .map(|work| work.new_feed())
+                    .unwrap_or_default();
+                Taking {
+                    work,
+                    feed,
+                    next: AtomicU64::new(asked.from),
+                    all: AtomicBool::new(false),
+                }
             },
             sent: |_, _| stock::once(async { image::Sent::Enough }),
         })
         .on_bytes_returning_credit(|taking, said| async move {
-            taking.feed(Fed::Bytes(said.bytes)).await
+            let at = taking
+                .next
+                .fetch_add(said.bytes.len() as u64, Ordering::Relaxed);
+            taking.feed(Fed::Bytes(at, said.bytes)).await;
         })
         .on_all(|taking, _| async move {
             taking.all.store(true, Ordering::Relaxed);
-            taking.feed(Fed::All).await;
+            taking
+                .feed(Fed::All(taking.next.load(Ordering::Relaxed)))
+                .await;
         })
         .on_end(|taking, _| async move {
             if !taking.all.load(Ordering::Relaxed) {
-                taking.feed(Fed::Gone).await;
+                taking.feed(Fed::Gone(taking.feed)).await;
             }
         })
         .in_order(),
@@ -139,6 +153,9 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
 /// Takes in a disk image, for a change that wants it.
 pub struct Taking {
     work: Option<Arc<Work>>,
+    /// Its number among the feeds of that change, and where the next byte belongs.
+    feed: u64,
+    next: AtomicU64,
     all: AtomicBool,
 }
 
@@ -173,16 +190,22 @@ fn told(changer: &Changer) -> Vec<changes::Telling> {
                         reversible,
                         written,
                         most,
-                        ..
-                    }) => disks::WasCutOff {
-                        name,
-                        target,
-                        change,
-                        reversible,
-                        written,
-                        most,
+                        why: not,
+                    }) => {
+                        let (why, text, at) = why(&not);
+                        disks::WasCutOff {
+                            name,
+                            target,
+                            change,
+                            reversible,
+                            written,
+                            most,
+                            why,
+                            text,
+                            at,
+                        }
+                        .into()
                     }
-                    .into(),
                     _ => disks::Over {
                         name,
                         target,
@@ -211,6 +234,10 @@ fn ended(outcome: Outcome) -> change::Changing {
             restart,
         }
         .into(),
+        Outcome::NotKnown(not) => {
+            let (why, text, at) = why(&not);
+            disks::NotKnown { why, text, at }.into()
+        }
         Outcome::NotDone(not) => {
             let (why, text, at) = why(&not);
             disks::NotDone { why, text, at }.into()
@@ -271,7 +298,7 @@ fn find(changer: &Arc<Changer>, asked: change::ChangingFrom) -> Found {
         None => match changer.outcome(name) {
             Ok(Some((_, _, outcome))) => Found::Over(outcome),
             Ok(None) => Found::None,
-            Err(why) => Found::Over(Outcome::NotDone(why)),
+            Err(why) => Found::Over(Outcome::NotKnown(why)),
         },
     };
     match asked {
@@ -293,7 +320,7 @@ fn find(changer: &Arc<Changer>, asked: change::ChangingFrom) -> Found {
             } else {
                 Way::Reverse
             };
-            match changer.go_on(Name(asked.name), way) {
+            match changer.go_on(Name(asked.name), way, asked.check) {
                 Ok(work) => Found::Work(work),
                 Err(_) => known(Name(asked.name)),
             }
@@ -318,9 +345,10 @@ impl Source<change::Changing> for Reporter {
             let (mut outcome, mut wants) = (work.outcome.subscribe(), work.wants.subscribe());
             loop {
                 let wanted = *wants.borrow_and_update();
-                if let Some(from) = wanted.filter(|_| wanted != self.wanted) {
+                if wanted.is_some() && self.wanted.is_none() {
                     self.wanted = wanted;
-                    return Ok(disks::Wants { from }.into());
+                    // Some can have come since, by a feed of an earlier session.
+                    return Ok(disks::Wants { from: work.next() }.into());
                 }
                 if let Some(over) = outcome.borrow_and_update().clone() {
                     return Ok(ended(over));

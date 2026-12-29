@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
 use crate::change::{Change, CutOff, Fields, Outcome, Target, Why, field};
@@ -33,17 +34,20 @@ pub(crate) type Protects = Arc<dyn Fn(&Disk, Option<&Part>) -> Option<String> + 
 
 /// A piece of a disk image.
 pub(crate) enum Fed {
-    Bytes(Vec<u8>),
-    /// That was all of it.
-    All,
-    /// No more of it can be had.
-    Gone,
+    /// From this place in it on.
+    Bytes(u64, Vec<u8>),
+    /// That was all of it, up to this place.
+    All(u64),
+    /// No more of it can be had from the feed of this number.
+    Gone(u64),
 }
 
 /// A change that is under way, or whose outcome is waited for.
 pub(crate) struct Work {
     pub(crate) target: Target,
     pub(crate) change: Change,
+    /// Whether a disk image that is gone on with is given from its start, to see that it is the same.
+    checks: bool,
     stop: AtomicBool,
     /// How many bytes are done, and of how many, as far as that is known.
     done: AtomicU64,
@@ -54,6 +58,10 @@ pub(crate) struct Work {
     /// Where a disk image is given, and where it is taken by the one that writes it.
     pub(crate) feed: mpsc::Sender<Fed>,
     fed: Mutex<mpsc::Receiver<Fed>>,
+    /// How many feeds there were. The last one counts, where another was begun in a new session.
+    feeds: AtomicU64,
+    /// Where the next byte of the disk image is wanted from now.
+    next: AtomicU64,
 }
 
 impl Work {
@@ -62,8 +70,11 @@ impl Work {
         Self {
             feed,
             fed: Mutex::new(fed),
+            feeds: AtomicU64::new(0),
+            next: AtomicU64::new(0),
             target,
             change,
+            checks: false,
             stop: AtomicBool::new(false),
             done: AtomicU64::new(0),
             of: AtomicU64::new(0),
@@ -75,7 +86,7 @@ impl Work {
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         // One that waits for a disk image looks only when something comes. If there is no room, something does.
-        let _ = self.feed.try_send(Fed::Gone);
+        let _ = self.feed.try_send(Fed::Gone(0));
     }
 
     /// Says what came of it, and takes no more of a disk image.
@@ -85,6 +96,15 @@ impl Work {
             .unwrap_or_else(PoisonError::into_inner)
             .close();
         self.outcome.send_replace(Some(outcome));
+    }
+
+    /// The number of a new feed.
+    pub(crate) fn new_feed(&self) -> u64 {
+        self.feeds.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(crate) fn next(&self) -> u64 {
+        self.next.load(Ordering::Relaxed)
     }
 
     fn is_stopped(&self) -> bool {
@@ -172,21 +192,52 @@ fn disk_failed(error: &io::Error) -> Why {
 /// The journal that is attached now, tried again for as long as it can't be reached.
 struct Patient<'a> {
     changer: &'a Changer,
-    /// Gives up once this is set.
+    /// Gives up once this is set, or once the computer is to restart.
     until: Option<&'a AtomicBool>,
+    /// The journal that is known to have the change's records so far.
+    has_it: Mutex<Option<Arc<dyn Journal>>>,
 }
 
-impl Patient<'_> {
-    fn with<T>(&self, ask: impl Fn(&dyn Journal) -> io::Result<T>) -> io::Result<T> {
+impl<'a> Patient<'a> {
+    fn new(changer: &'a Changer, until: Option<&'a AtomicBool>) -> Self {
+        Self {
+            changer,
+            until,
+            has_it: Mutex::default(),
+        }
+    }
+
+    /// Another journal can have been attached since. A record that is added to one without those before it would be lost.
+    fn has_the_rest(
+        &self,
+        journal: &Arc<dyn Journal>,
+        change: Name,
+        record: &[u8],
+    ) -> io::Result<()> {
+        let mut has_it = self.has_it.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_known = has_it
+            .as_ref()
+            .is_some_and(|known| Arc::ptr_eq(known, journal));
+        if !is_known && !Record::is_first(record) && journal.records(change)?.is_empty() {
+            return Err(io::Error::other(
+                "it isn't the journal that the change was begun in",
+            ));
+        }
+        *has_it = Some(journal.clone());
+        Ok(())
+    }
+
+    fn with<T>(&self, ask: impl Fn(&Arc<dyn Journal>) -> io::Result<T>) -> io::Result<T> {
         loop {
             let journal = self.changer.journal();
             let went = match &journal {
-                Some(journal) => ask(&**journal),
+                Some(journal) => ask(journal),
                 None => Err(io::Error::other("there is none")),
             };
-            let given_up = self
+            let stopped = self
                 .until
                 .is_some_and(|until| until.load(Ordering::Relaxed));
+            let given_up = stopped || self.changer.closing.load(Ordering::Relaxed);
             if went.is_ok() || given_up {
                 return went;
             }
@@ -203,7 +254,10 @@ impl Journal for Patient<'_> {
         self.with(|journal| journal.records(change))
     }
     fn add(&self, change: Name, record: &[u8]) -> io::Result<()> {
-        self.with(|journal| journal.add(change, record))
+        self.with(|journal| {
+            self.has_the_rest(journal, change, record)?;
+            journal.add(change, record)
+        })
     }
     fn erase(&self, change: Name) -> io::Result<()> {
         self.with(|journal| journal.erase(change))
@@ -228,13 +282,17 @@ fn said(outcome: (bool, bool)) -> Vec<u8> {
     vec![u8::from(outcome.0), u8::from(outcome.1)]
 }
 
-fn not_done(why: &Why) -> Record {
+fn said_why(why: &Why) -> Vec<u8> {
     let (code, text, at) = why.code();
     let mut to = Vec::new();
     field(&mut to, &code.to_le_bytes());
     field(&mut to, text.as_bytes());
     field(&mut to, &at.to_le_bytes());
-    Record::NotDone(to)
+    to
+}
+
+fn not_done(why: &Why) -> Record {
+    Record::NotDone(said_why(why))
 }
 
 fn why_not(from: &[u8]) -> Why {
@@ -324,17 +382,30 @@ impl Changer {
         if is_new {
             let (changer, own) = (self.clone(), work.clone());
             std::thread::spawn(move || {
-                own.end(changer.make(name, &own));
+                let outcome = changer.make(name, &own);
+                if matches!(outcome, Outcome::NotKnown(_)) {
+                    // It is looked for again when it is asked for again.
+                    changer.works().remove(&name);
+                }
+                own.end(outcome);
             });
         }
         work
     }
 
     /// Goes on with one that was cut off.
-    pub(crate) fn go_on(self: &Arc<Self>, name: Name, way: Way) -> Result<Arc<Work>, Why> {
+    pub(crate) fn go_on(
+        self: &Arc<Self>,
+        name: Name,
+        way: Way,
+        checks: bool,
+    ) -> Result<Arc<Work>, Why> {
         let state = self.state(name)?.ok_or(Why::NoPart)?;
         let (target, change) = of_asked(&state.clone().asked()).ok_or(Why::Changed)?;
-        let work = Arc::new(Work::new(target, change));
+        let work = Arc::new(Work {
+            checks,
+            ..Work::new(target, change)
+        });
         {
             let mut works = self.works();
             if works
@@ -344,11 +415,15 @@ impl Changer {
                 return Err(Why::Busy);
             }
             works.insert(name, work.clone());
+            if self.closing.load(Ordering::Relaxed) {
+                works.remove(&name);
+                return Err(Why::Stopped);
+            }
         }
         let (changer, own) = (self.clone(), work.clone());
         std::thread::spawn(move || {
             let went = changer.resume(name, &own, state, way);
-            own.end(went.unwrap_or_else(|why| changer.left(name, why)));
+            own.end(went.unwrap_or_else(|why| changer.left(name, &own, why)));
         });
         Ok(work)
     }
@@ -370,24 +445,36 @@ impl Changer {
     }
 
     fn state(&self, name: Name) -> Result<Option<State>, Why> {
+        Ok(State::of(&self.records(name)?))
+    }
+
+    fn records(&self, name: Name) -> Result<Vec<Vec<u8>>, Why> {
         let journal = self.journal().ok_or(Why::NoJournal)?;
-        let records = journal
+        journal
             .records(name)
-            .map_err(|error| Why::Journal(words(&error)))?;
-        Ok(State::of(&records))
+            .map_err(|error| Why::Journal(words(&error)))
     }
 
     /// The outcome of a change that no one works on, by the journal; none if it has none.
     pub(crate) fn outcome(&self, name: Name) -> Result<Option<(Target, Change, Outcome)>, Why> {
-        let Some(state) = self.state(name)? else {
+        let records = self.records(name)?;
+        let Some(state) = State::of(&records) else {
             return Ok(None);
         };
+        // Without a word on it, the server's program ended.
+        let stopped = records
+            .last()
+            .and_then(|record| match Record::from_bytes(record) {
+                Some(Record::Stopped(why)) => Some(why_not(&why)),
+                _ => None,
+            });
         let Some((target, change)) = of_asked(&state.clone().asked()) else {
             return Ok(None);
         };
         let cut = |reversible, far: Far| {
+            let why = stopped.clone().unwrap_or(Why::Stopped);
             Outcome::CutOff(CutOff {
-                why: Why::Stopped,
+                why,
                 reversible,
                 written: far.safe,
                 most: far.most,
@@ -435,12 +522,38 @@ impl Changer {
         Ok(left)
     }
 
-    /// The outcome of one that went no further, with why.
-    fn left(&self, name: Name, why: Why) -> Outcome {
-        match self.outcome(name) {
-            Ok(Some((_, _, Outcome::CutOff(cut)))) => Outcome::CutOff(CutOff { why, ..cut }),
-            Ok(Some((_, _, outcome))) => outcome,
-            _ => Outcome::NotDone(why),
+    /// The outcome of one that had begun and went no further, with why. The journal says where it is, so it is waited for.
+    fn left(&self, name: Name, work: &Work, why: Why) -> Outcome {
+        loop {
+            match self.outcome(name) {
+                Ok(Some((_, _, Outcome::CutOff(cut)))) => {
+                    // It is told after a restart too, if the journal can still be reached.
+                    if let Some(journal) = self.journal() {
+                        let _ = tell(&*journal, name, &Record::Stopped(said_why(&why)));
+                    }
+                    return Outcome::CutOff(CutOff { why, ..cut });
+                }
+                Ok(Some((_, _, outcome))) => return outcome,
+                // It is another journal, or none that can be reached.
+                Ok(None) | Err(_) if self.closing.load(Ordering::Relaxed) => {
+                    let (written, _) = work.progress();
+                    let erases = matches!(
+                        work.change,
+                        Change::Image { .. }
+                            | Change::Format {
+                                number: Some(_),
+                                ..
+                            }
+                    );
+                    return Outcome::CutOff(CutOff {
+                        why,
+                        reversible: !erases,
+                        written,
+                        most: written + STRETCH,
+                    });
+                }
+                Ok(None) | Err(_) => std::thread::sleep(AGAIN),
+            }
         }
     }
 
@@ -497,7 +610,16 @@ impl Changer {
             Change::Format { number: None, .. } | Change::Image { number: None, .. }
         );
         let number = number_of(change);
-        let claimed = self.claim(found, whole, number)?;
+        let start = number
+            .and_then(|number| listed.part(number))
+            .map(|part| part.start);
+        let claimed = self.claim(found, whole, start)?;
+        // Something can have written to it since it was looked at, and what the system remembers of the disk doesn't show what was
+        // written to a part.
+        found.disk.forget().map_err(|error| disk_failed(&error))?;
+        if self.find(&found.listed.target())?.listed.etag != listed.etag {
+            return Err(Why::Changed);
+        }
         if !whole {
             for part in listed.parts().filter(|part| is_ntfs(part)) {
                 let erased = Some(part.number) == number
@@ -511,7 +633,9 @@ impl Changer {
                     continue;
                 }
                 let view = self.view(found, (part.start, part.length), InUse::all())?;
-                if Format::is_asleep(&view.file(), &work.stop) {
+                if Format::is_asleep(&view.file(), &work.stop)
+                    .map_err(|refused| why(&view, refused))?
+                {
                     return Err(Why::Asleep);
                 }
             }
@@ -530,10 +654,8 @@ impl Changer {
         }
     }
 
-    fn claim(&self, found: &Found, whole: bool, number: Option<u64>) -> Result<Box<dyn Send>, Why> {
-        let start = number
-            .and_then(|number| found.listed.part(number))
-            .map(|part| part.start);
+    /// Has the disk, or the part that starts at `start`, for this change alone.
+    fn claim(&self, found: &Found, whole: bool, start: Option<u64>) -> Result<Box<dyn Send>, Why> {
         if !whole && start.is_none() {
             return Ok(Box::new(()));
         }
@@ -559,7 +681,8 @@ impl Changer {
         match self.outcome(name) {
             Ok(Some((_, _, outcome))) => return outcome,
             Ok(None) => {}
-            Err(why) => return Outcome::NotDone(why),
+            // It can have been begun.
+            Err(why) => return Outcome::NotKnown(why),
         }
         if self.closing.load(Ordering::Relaxed) {
             return Outcome::NotDone(Why::Stopped);
@@ -586,15 +709,13 @@ impl Changer {
             self.prepare(name, work, &found)
         };
         drop(claimed);
-        self.over(name, &found, change, went)
+        self.over(name, work, &found, went)
     }
 
     /// Tells the journal how a change ended, and the system of what is there now.
-    fn over(&self, name: Name, found: &Found, change: &Change, went: Result<(), End>) -> Outcome {
-        let patient = Patient {
-            changer: self,
-            until: None,
-        };
+    fn over(&self, name: Name, work: &Work, found: &Found, went: Result<(), End>) -> Outcome {
+        let change = &work.change;
+        let patient = Patient::new(self, None);
         match went {
             Ok(()) => {
                 let on_ntfs = number_of(change)
@@ -619,16 +740,13 @@ impl Changer {
                 }
                 Outcome::NotDone(why)
             }
-            Err(End::Cut(why)) => self.left(name, why),
+            Err(End::Cut(why)) => self.left(name, work, why),
         }
     }
 
     /// Prepares a change, and writes it in one last step.
     fn prepare(&self, name: Name, work: &Work, found: &Found) -> Result<(), End> {
-        let begun = Patient {
-            changer: self,
-            until: Some(&work.stop),
-        };
+        let begun = Patient::new(self, Some(&work.stop));
         tell(
             &begun,
             name,
@@ -641,10 +759,7 @@ impl Changer {
             return Err(Why::Stopped.into());
         }
         // From here on it is finished.
-        let patient = Patient {
-            changer: self,
-            until: None,
-        };
+        let patient = Patient::new(self, None);
         tell(&patient, name, &Record::Ready(step.clone())).map_err(Why::from)?;
         step.write(&*found.disk, name, Way::Finish)
             .map_err(|stopped| End::Cut(stopped.into()))
@@ -712,6 +827,13 @@ impl Changer {
                 Ok(step)
             }
             Change::Discard { number } => self.awake(work, found, part(number)?),
+            Change::Mend { number } => {
+                let part = part(number)?;
+                let view = self.view(found, (part.start, part.length), InUse::all())?;
+                Format::mend(&view.file(), &work.stop).map_err(|refused| why(&view, refused))?;
+                let pieces = view.held()?;
+                self.noted(found, part.start, part.length, pieces)
+            }
             Change::Image { .. } => Err(Why::OnlyWhole),
         }
     }
@@ -719,7 +841,8 @@ impl Changer {
     fn halves(&self, found: &Found, table: &Gpt) -> Result<Step, Why> {
         let halves = table
             .halves(&*found.disk)
-            .map_err(|error| disk_failed(&error))?;
+            .map_err(|error| disk_failed(&error))?
+            .ok_or(Why::OddTable)?;
         Ok(Step {
             halves: Some(halves),
             ..Step::default()
@@ -784,7 +907,7 @@ impl Changer {
         kind.check(&look.file(), &work.stop)
             .map_err(|refused| why(&look, refused))?;
         drop(look);
-        self.mend(work, found, part, kind)?;
+        self.is_closed(work, found, part, kind)?;
         let look = self.view(found, place, InUse::all())?;
         let refused = |refused| why(&look, refused);
         if length < part.length
@@ -834,39 +957,18 @@ impl Changer {
         Ok(step)
     }
 
-    /// Mends an ext4 filesystem that wasn't closed properly, as a change of its own, which is a resize to the size that it has. What it
-    /// has in use is known only then.
-    fn mend(&self, work: &Work, found: &Found, part: &Part, kind: Format) -> Result<(), Why> {
+    /// What an ext4 filesystem has in use is known only if it was closed properly.
+    fn is_closed(&self, work: &Work, found: &Found, part: &Part, kind: Format) -> Result<(), Why> {
+        if kind != Format::Ext4 {
+            return Ok(());
+        }
         let view = self.view(found, (part.start, part.length), InUse::all())?;
-        if kind != Format::Ext4
-            || Format::is_closed(&view.file(), &work.stop).map_err(|refused| why(&view, refused))?
-        {
-            return Ok(());
+        let is_closed = Format::is_closed(&view.file(), &work.stop);
+        if is_closed.map_err(|refused| why(&view, refused))? {
+            Ok(())
+        } else {
+            Err(Why::Unclosed)
         }
-        Format::mend(&view.file(), &work.stop).map_err(|refused| why(&view, refused))?;
-        let pieces = view.held()?;
-        drop(view);
-        if pieces.is_empty() {
-            return Ok(());
-        }
-        let step = self.noted(found, part.start, part.length, pieces)?;
-        let (name, patient) = (
-            Name::new(),
-            Patient {
-                changer: self,
-                until: None,
-            },
-        );
-        let change = Change::Resize {
-            number: part.number,
-            length: part.length,
-        };
-        tell(&patient, name, &Record::Begun(asked(&work.target, &change)))?;
-        tell(&patient, name, &Record::Ready(step.clone()))?;
-        step.write(&*found.disk, name, Way::Finish)?;
-        patient
-            .erase(name)
-            .map_err(|error| Why::Journal(words(&error)))
     }
 
     /// Discards what a system that is asleep left on a part.
@@ -893,7 +995,7 @@ impl Changer {
         }
         // Until its log is applied, the filesystem doesn't say reliably what it has in use. So all is held back.
         let view = self.view(found, (part.start, part.length), InUse::all())?;
-        if !Format::is_asleep(&view.file(), &work.stop) {
+        if !Format::is_asleep(&view.file(), &work.stop).map_err(|refused| why(&view, refused))? {
             return Err(Why::NotAsleep);
         }
         let discarded = Format::discard(&view.file(), &work.stop);
@@ -914,10 +1016,7 @@ impl Changer {
             .saturating_sub(MIB)
             .max(from + engine::held(length));
         let clear = [(last, from + length - last)];
-        let patient = Patient {
-            changer: self,
-            until: None,
-        };
+        let patient = Patient::new(self, None);
         let mut fed = work.fed.lock().unwrap_or_else(PoisonError::into_inner);
         let mut image = match &work.change {
             Change::Image { length: said, .. } => Some(Image::new(work, &mut fed, *said, length)),
@@ -925,16 +1024,25 @@ impl Changer {
         };
         // Nothing is erased before it is known that a computer could start from it here.
         let safe = far.as_ref().map_or(0, |far| far.safe);
+        // One that was begun stays cut off, whatever keeps it from going on.
+        let begun_before = far.is_some();
+        let not = |why| {
+            if begun_before {
+                End::Cut(why)
+            } else {
+                End::Not(why)
+            }
+        };
+        if let (Some(image), Some(far), true) = (&mut image, &far, work.checks) {
+            image.compare(far).map_err(not)?;
+        }
         if let Some(image) = &mut image {
-            let first = image.next_stretch(safe)?;
+            let first = image.next_stretch(safe).map_err(not)?;
             if safe == 0 && part.is_none() && holds::is_missized(first, found.listed.sector) {
                 return Err(Why::Missized.into());
             }
         }
-        let until_stopped = Patient {
-            changer: self,
-            until: Some(&work.stop),
-        };
+        let until_stopped = Patient::new(self, Some(&work.stop));
         let begun = match far {
             None => {
                 let asked = asked(&work.target, &work.change);
@@ -955,7 +1063,13 @@ impl Changer {
                 .map_err(|stopped| End::Cut(stopped.into()))?,
         };
         let Some(mut erasing) = begun.map(|erasing| erasing.with(&patient)) else {
-            return Err(Why::Stopped.into());
+            // The note never came to the disk. If all is as it was, nothing did.
+            let is_as_it_was = found.listed.etag == work.target.etag;
+            return Err(if is_as_it_was {
+                End::Not(Why::Stopped)
+            } else {
+                End::Cut(Why::Disturbed { at: from })
+            });
         };
         let went = match (&mut image, &work.change) {
             (Some(image), _) => image.write(&mut erasing, safe, &patient, name),
@@ -1006,7 +1120,37 @@ impl Changer {
             work.change,
             Change::Format { number: None, .. } | Change::Image { number: None, .. }
         );
-        let _claimed = self.claim(&found, whole, number_of(&work.change))?;
+        // The table can have the part or not by now, so it is known by where it is.
+        let start = match (&state, &work.change) {
+            _ if whole => None,
+            (State::Erasing { from, .. }, _) => Some(*from),
+            (
+                State::Ready {
+                    step:
+                        Step {
+                            start: Some(start), ..
+                        },
+                    ..
+                },
+                _,
+            ) => Some(start.at),
+            (_, Change::Make { start, .. }) => Some(*start),
+            (_, change) => number_of(change)
+                .and_then(|number| found.listed.part(number))
+                .map(|part| part.start),
+        };
+        let mut uses: Vec<_> = found
+            .listed
+            .parts()
+            .filter(|part| whole || Some(part.start) == start)
+            .flat_map(|part| &part.uses)
+            .collect();
+        uses.extend(&found.listed.uses);
+        if let Some(by) = uses.first() {
+            return Err(Why::InUse((*by).clone()));
+        }
+        let _claimed = self.claim(&found, whole, start)?;
+        found.disk.forget().map_err(|error| disk_failed(&error))?;
         match (state, way) {
             (State::Ready { step, .. }, way) => {
                 step.undisturbed(&*found.disk, name)?;
@@ -1019,7 +1163,7 @@ impl Changer {
                 if way == Way::Reverse {
                     self.computer.take_up(&found.name);
                 }
-                Ok(self.over(name, &found, &work.change, went))
+                Ok(self.over(name, work, &found, went))
             }
             (
                 State::Erasing {
@@ -1029,15 +1173,16 @@ impl Changer {
                 },
                 Way::Finish,
             ) => {
+                engine::belongs_there(&*found.disk, name, from, &belongs)?;
                 engine::belong(&*found.disk, from, &belongs)?;
-                Ok(self.over(name, &found, &work.change, Ok(())))
+                Ok(self.over(name, work, &found, Ok(())))
             }
             (State::Erasing { far, .. }, Way::Finish) => {
                 let went = self.erase(name, work, &found, Some(far));
-                Ok(self.over(name, &found, &work.change, went))
+                Ok(self.over(name, work, &found, went))
             }
-            (State::Erasing { .. }, Way::Reverse) => Err(Why::OnlyWhole),
-            _ => Ok(self.left(name, Why::Stopped)),
+            (State::Erasing { .. }, Way::Reverse) => Err(Why::NotReversible),
+            _ => Ok(self.left(name, work, Why::Stopped)),
         }
     }
 
@@ -1060,7 +1205,7 @@ impl Changer {
         kind.check(&view.file(), &work.stop)
             .map_err(|refused| why(&view, refused))?;
         if kind == Format::Ext4 {
-            Format::mend(&view.file(), &work.stop).map_err(|refused| why(&view, refused))?;
+            self.is_closed(&work, &found, part, kind)?;
         }
         let least = kind
             .smallest(&view.file(), &work.stop)
@@ -1084,9 +1229,10 @@ fn why(view: &View, refused: Refused) -> Why {
 fn number_of(change: &Change) -> Option<u64> {
     match change {
         Change::Make { .. } => None,
-        Change::Delete { number } | Change::Resize { number, .. } | Change::Discard { number } => {
-            Some(*number)
-        }
+        Change::Delete { number }
+        | Change::Resize { number, .. }
+        | Change::Discard { number }
+        | Change::Mend { number } => Some(*number),
         Change::Format { number, .. } | Change::Image { number, .. } => *number,
     }
 }
@@ -1135,17 +1281,32 @@ impl<'a> Image<'a> {
         if self.at < from {
             self.at = from;
         }
+        // It is asked for once, and then comes to its end.
         self.work
-            .wants
-            .send_replace(Some(self.at + self.came.len() as u64));
+            .next
+            .store(self.at + self.came.len() as u64, Ordering::Relaxed);
+        if self.work.wants.borrow().is_none() {
+            self.work.wants.send_replace(Some(self.at));
+        }
         while !self.ended && (self.came.len() as u64) < STRETCH {
             if self.work.is_stopped() {
                 return Err(Why::Stopped);
             }
+            let wanted = self.at + self.came.len() as u64;
+            self.work.next.store(wanted, Ordering::Relaxed);
             match self.fed.blocking_recv() {
-                Some(Fed::Bytes(bytes)) => self.came.extend(bytes),
-                Some(Fed::All) => self.ended = true,
-                Some(Fed::Gone) | None => return Err(Why::Stopped),
+                // An earlier session's feed can still be giving what this one gives too.
+                Some(Fed::Bytes(at, bytes)) if at <= wanted => {
+                    let known = (wanted - at).min(bytes.len() as u64) as usize;
+                    self.came.extend(&bytes[known..]);
+                }
+                Some(Fed::Bytes(..)) => return Err(Why::OtherImage),
+                Some(Fed::All(at)) => self.ended = at == wanted,
+                Some(Fed::Gone(feed)) if feed == self.work.feeds.load(Ordering::Relaxed) => {
+                    return Err(Why::Stopped);
+                }
+                Some(Fed::Gone(_)) => {}
+                None => return Err(Why::Stopped),
             }
             let end = self.at + self.came.len() as u64;
             if end > self.room {
@@ -1157,6 +1318,21 @@ impl<'a> Image<'a> {
             }
         }
         Ok(&self.came)
+    }
+
+    /// Takes in what is there already, and compares it with what was written.
+    fn compare(&mut self, far: &Far) -> Result<(), Why> {
+        for &(end, digest) in &far.stretches {
+            self.next_stretch(self.at)?;
+            let length = (end - self.at) as usize;
+            let is_same = |came: &[u8]| <[u8; 32]>::from(Sha256::digest(came)) == digest;
+            if !self.came.get(..length).is_some_and(is_same) {
+                return Err(Why::OtherImage);
+            }
+            self.came.drain(..length);
+            self.at = end;
+        }
+        Ok(())
     }
 
     /// Writes what is left of it, and gives its first MiB.

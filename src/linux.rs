@@ -6,7 +6,7 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -30,7 +30,7 @@ const USES: usize = 16;
 
 pub(crate) struct Linux {
     root: PathBuf,
-    /// Whether files that are used as disks are listed too, for a test on the system's own devices.
+    /// Whether files that are used as disks are listed too.
     loops: bool,
 }
 
@@ -42,7 +42,6 @@ impl Linux {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn with_loops() -> Self {
         Self {
             root: "/".into(),
@@ -307,13 +306,18 @@ impl Computer for Linux {
     }
 
     fn open(&self, name: &str) -> io::Result<Box<dyn Bytes>> {
-        let file = File::open(self.device(name))?;
+        let path = self.device(name);
+        let file = File::open(&path)?;
         let length = self.number(&format!("sys/block/{name}/size")) * SECTOR;
-        Ok(Box::new(Opened {
+        let opened = Opened {
+            path,
             file,
             direct: None,
             length,
-        }))
+        };
+        // Without the tool for it, what the system remembers has to do for a listing.
+        let _ = opened.forget();
+        Ok(Box::new(opened))
     }
 
     fn to_change(&self, name: &str) -> io::Result<Arc<dyn Device>> {
@@ -394,6 +398,7 @@ impl Computer for Linux {
 
 /// A disk that is open. One that is open to be changed can be written to.
 pub(crate) struct Opened {
+    path: PathBuf,
     file: File,
     /// The same disk, past the system's memory, which not every filesystem has for a file.
     direct: Option<File>,
@@ -418,11 +423,14 @@ impl Opened {
             .custom_flags(DIRECT)
             .open(path)
             .ok();
-        Ok(Self {
+        let opened = Self {
+            path: path.to_owned(),
             file,
             direct,
             length,
-        })
+        };
+        opened.forget()?;
+        Ok(opened)
     }
 }
 
@@ -449,6 +457,23 @@ impl Device for Opened {
 
     fn keep(&self) -> io::Result<()> {
         self.file.sync_all()
+    }
+
+    fn forget(&self) -> io::Result<()> {
+        // A disk and each of its parts are remembered apart, so what was written to a part, as by a filesystem that was mounted, isn't
+        // seen by one that reads the disk.
+        if !self.file.metadata()?.file_type().is_block_device() {
+            return Ok(());
+        }
+        let forgot = run(
+            "blockdev",
+            &["--flushbufs"],
+            &self.path,
+            &AtomicBool::new(false),
+        );
+        forgot
+            .map(drop)
+            .map_err(|(_, refused)| io::Error::other(format!("blockdev: {refused:?}")))
     }
 
     fn read_back(&self, into: &mut [u8], at: u64) -> io::Result<()> {

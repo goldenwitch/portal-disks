@@ -1,4 +1,10 @@
+# The bench program is for virtual machines (bench/linux.py), and isn't tested itself.
+exclude_globs = ["examples/**"]
 exclude_re = [
-    # Only root can have a device for itself, and the tests aren't run as root.
+    # Only root can have a device for itself or change what the system has of a disk, and the tests aren't run as root.
     "is_held",
+    "take_up",
+    "tell_the_system",
+    "with_loops",
+    "forget -> io::Result",
 ]

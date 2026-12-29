@@ -88,6 +88,10 @@ async fn make_room<S: Session>(client: &Client<S>, disk: &Disk, number: u64) -> 
                 }
                 return client.forget(name).await;
             }
+            Said::Over(Outcome::NotKnown(why)) => {
+                println!("It isn't known what came of it: {why}");
+                return Ok(());
+            }
             Said::Over(Outcome::NotDone(why)) => {
                 println!("Nothing was changed: {why}");
                 return client.forget(name).await;
@@ -110,6 +114,9 @@ fn a_new_part(start: u64, length: u64) -> Change {
 - **`allows`** says at once what the listing shows to be in the way, and **`erased_by`** which parts a change erases.
   The server checks all of it again, and more.
 - **Places and lengths** are in bytes. A part starts at a whole MiB, and its length is rounded down to one.
+- **`NotDone(Unclosed)`** is for an ext4 filesystem that wasn't closed properly. Once the person agrees, the
+  application asks for `Change::Mend`, and then for the resize again.
+- **`NotKnown`** says that the journal can't be read. The application asks again by the same name once it can.
 - **An outcome stays in the journal** until the application forgets it. Until then `follow` gives it again.
 - **Dropping a `Changing` doesn't stop the change.** `stop` does, unless it is in its last step.
 
@@ -149,19 +156,24 @@ async fn write<S: Session>(
 
 - **Its length** is in `Change::Image` if it is known. One that turns out to be another is cut off, as `OtherImage`.
 - **Nothing is erased** until the first 16 MiB have come, or all of a shorter one.
-- **An application that shows how far it is** gives the bytes in a task of its own, and calls `next` meanwhile.
+- **`Wants` comes once.** An application that shows how far it is gives the bytes in a task of its own, and calls
+  `next` meanwhile.
+- **To try it without a disk of your own,** `Server::with_loops` lists files that `losetup` has made disks of too.
 
 ## Go on after a change was cut off
 
 ```rust
 use contracts_behaviors::Session;
-use portal_disks::{Client, Is, NotAnswered};
+use portal_disks::{Change, Client, Is, NotAnswered};
 
 async fn go_on<S: Session>(client: &Client<S>, finish: bool) -> Result<(), NotAnswered> {
     for known in client.changes().await? {
         match known.is {
-            Is::CutOff { reversible, .. } => {
-                let mut changing = if finish || !reversible {
+            // This wants the disk image, and is finished as one is written.
+            Is::CutOff(_) if matches!(known.change, Change::Image { .. }) => {}
+            Is::CutOff(cut) => {
+                println!("{} was cut off: {}", known.target.serial(), cut.why);
+                let mut changing = if finish || !cut.reversible {
                     client.finish(known.name).await?
                 } else {
                     client.reverse(known.name).await?

@@ -190,26 +190,37 @@ async fn a_disk_image_goes_on_in_the_next_session() {
     // It is under way, and is one change however often it is asked for.
     let known = first.client.changes().await.expect("told");
     assert_eq!(
-        (known.len(), known[0].name, known[0].is, &known[0].change),
-        (1, name, Is::UnderWay, &change)
+        (known.len(), known[0].name, &known[0].is, &known[0].change),
+        (1, name, &Is::UnderWay, &change)
     );
     lose(&first.session);
     assert_eq!(changing.outcome().await, Err(NotAnswered::Lost));
+    // Where the change is, the journal says, which is out of reach.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(pair.server.under_way().len(), 1);
+
+    let next = pair.join().await;
     while !pair.server.under_way().is_empty() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-
-    let next = pair.join().await;
     let known = next.client.changes().await.expect("told");
-    let Is::CutOff {
+    let Is::CutOff(crate::CutOff {
         reversible: false,
         written,
         most,
-    } = known[0].is
+        why: Why::Stopped,
+    }) = known[0].is
     else {
         panic!("{known:?}")
     };
     assert_eq!((written, most), (32 * MIB, 32 * MIB));
+    // The disk is known again by what the change says of it, though it has another etag.
+    let disk = next.disk().await;
+    assert!(disk.is(&known[0].target) && disk.target() != known[0].target);
+    assert_eq!(
+        (known[0].target.serial(), known[0].target.length()),
+        ("S1", 80 * MIB)
+    );
     let another = next.make(make(70, 1, None)).await;
     assert!(matches!(another, Outcome::NotDone(_)), "{another:?}");
     let mut changing = next.client.finish(name).await.expect("asked");
@@ -305,7 +316,7 @@ async fn a_client_that_keeps_no_journal_changes_nothing() {
         .await
         .expect("asked");
     let why = Why::Journal("this computer keeps no journal".to_owned());
-    assert_eq!(changing.outcome().await, Ok(Outcome::NotDone(why)));
+    assert_eq!(changing.outcome().await, Ok(Outcome::NotKnown(why)));
     assert!(pair.image().iter().all(|&byte| byte == 0));
     let _ = &pair.computer;
 }

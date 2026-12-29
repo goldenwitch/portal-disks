@@ -23,6 +23,8 @@ pub(crate) struct Gpt {
     header: Vec<u8>,
     entries: Vec<u8>,
     each: usize,
+    /// Whether something about it would be lost, as it is written here: entries in another place, or a second table in the first sector.
+    odd: bool,
 }
 
 fn random() -> [u8; 16] {
@@ -59,6 +61,7 @@ impl Gpt {
             header,
             entries: vec![0; COUNT * EACH],
             each: EACH,
+            odd: false,
         }
     }
 
@@ -78,12 +81,20 @@ impl Gpt {
             let each = u32_at(&header, 84) as usize;
             let mut entries = vec![0; u32_at(&header, 80) as usize * each];
             disk.read_at(&mut entries, u64_at(&header, 72) * sector)?;
+            let slots = first[446..510].as_chunks::<16>().0;
+            let hybrid = slots
+                .iter()
+                .filter(|slot| slot.iter().any(|&byte| byte != 0))
+                .count()
+                > 1;
+            let elsewhere = at == 1 && u64_at(&header, 72) != 2;
             return Ok(Some(Self {
                 sector,
                 first,
                 header,
                 entries,
                 each,
+                odd: hybrid || elsewhere,
             }));
         }
         Ok(None)
@@ -142,8 +153,17 @@ impl Gpt {
     }
 
     /// The two halves, at the start and the end of the disk. A table that was made for a smaller disk is so fitted to this one.
-    pub(crate) fn halves(&self, disk: &dyn Bytes) -> io::Result<[Piece; 2]> {
+    /// None if something else is in their place, or would be lost.
+    pub(crate) fn halves(&self, disk: &dyn Bytes) -> io::Result<Option<[Piece; 2]>> {
         let (sector, last) = (self.sector, disk.length() / self.sector - 1);
+        let (first_free, second) = (2 + self.sectors(), last - self.sectors());
+        let is_part = |entry: &&[u8]| entry[..16] != [0; 16];
+        let mut parts = self.entries.chunks(self.each).filter(is_part);
+        if self.odd
+            || parts.any(|entry| u64_at(entry, 32) < first_free || u64_at(entry, 40) >= second)
+        {
+            return Ok(None);
+        }
         let mut entries = self.entries.clone();
         entries.resize((self.sectors() * sector) as usize, 0);
         let header = |own: u64, other: u64, entries_at: u64| {
@@ -167,7 +187,6 @@ impl Gpt {
             .copy_from_slice(&[0, 0, 2, 0, 0xEE, 0xFF, 0xFF, 0xFF, 1, 0, 0, 0, 0, 0, 0, 0]);
         first[458..462].copy_from_slice(&most.to_le_bytes());
         first[510..512].copy_from_slice(&[0x55, 0xAA]);
-        let second = last - self.sectors();
         let piece = |at: u64, new: Vec<u8>| -> io::Result<Piece> {
             let mut old = vec![0; new.len()];
             disk.read_at(&mut old, at * sector)?;
@@ -177,9 +196,9 @@ impl Gpt {
                 new,
             })
         };
-        Ok([
+        Ok(Some([
             piece(0, [first, header(1, last, 2), entries.clone()].concat())?,
             piece(second, [entries, header(last, 1, second)].concat())?,
-        ])
+        ]))
     }
 }

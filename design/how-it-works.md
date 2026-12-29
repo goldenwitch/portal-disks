@@ -50,6 +50,7 @@ The client asks for one **change** at a time to a disk. It is one of these:
 | Format a part | Puts an empty filesystem on it. | What is on the part |
 | Format a disk | Gives it an empty table. | Everything on the disk |
 | Write a disk image | Writes it to a part or a whole disk, and checks it. | What is on the part, or everything on the disk |
+| Mend a filesystem | Brings an ext4 filesystem that wasn't closed properly in order, as Linux does at a start. | Nothing |
 | Discard a sleep | Discards the memory that a sleeping system left on a part. | Unsaved work in that system, and possibly files that were saved shortly before it went to sleep |
 
 - The library knows from the listing what a change erases, so the client's application can say it before it asks for
@@ -89,6 +90,8 @@ The server checks these before it begins, and says which it was:
 - **The table doesn't allow it:** it is MBR, and the change is to the table. Or it was made for sectors of another
   size than the disk has, as when a disk was moved out of a USB case, and the disk can then be changed only as a
   whole.
+- **The table is laid out in another way** than the server writes one, so that something would be lost: its entries
+  are elsewhere, the first sector has a second table, or a part is where the table's second half goes.
 - **There isn't room,** or the disk can't be written to.
 - **Another change to that disk is under way or cut off,** or there is no [journal](#the-journal).
 
@@ -113,8 +116,8 @@ ordinary shutdown. When such a system wakes, it writes what it remembers over wh
 
 ## Two ways to change a disk
 
-**A change that is prepared first** is making, deleting or resizing a part, formatting a disk, or discarding a sleep.
-The disk is as it was until all of the change is ready:
+**A change that is prepared first** is making, deleting or resizing a part, formatting a disk, mending a filesystem,
+or discarding a sleep. The disk is as it was until all of the change is ready:
 
 1. If the change makes, resizes or mends a filesystem, the filesystem's own tool, such as `ntfsresize`, works on a
    view of the part that the server gives it, and not on the part. The server tells the tool where the part starts and
@@ -166,7 +169,8 @@ application that asked for it has had the outcome. No change is made without one
   application chooses whose it is.
 - When the server's application attaches the journal, the server reads which changes were cut off, and finds their
   disks by model, serial and size, and by the note if there is one.
-- While the journal can't be reached, a change waits before the next thing that it has to tell it.
+- While the journal can't be reached, a change waits before the next thing that it has to tell it. It goes on only
+  with a journal that has the records of it so far, as another can be attached meanwhile.
 - What has a note that the journal has no record of can only be erased, by formatting it or writing a disk image to
   it.
 
@@ -175,6 +179,8 @@ application that asked for it has had the outcome. No change is made without one
 - **Done.** The outcome can say that Windows has to start once before the size can be changed again, or that the
   server has to restart before its system sees the parts as they are now.
 - **Not done:** the disk has what it had, and the outcome says why.
+- **Not known:** the journal can't be read. The change can have been begun before, so the application asks again once
+  the journal is there.
 - **Cut off:** something stopped the change after it had begun to erase, or once the journal had the blocks for its
   last step. The outcome says how far it had come, and what stopped it. An error of the disk is told apart from every
   other.
@@ -205,6 +211,8 @@ replaced](changes.md#erasing).
   done*.
 - From before its checks until the change is over, a server MUST have what the change touches opened so that the
   system doesn't mount it.
+- A server MUST NOT go by what its system remembers of a disk from before the change had it for itself. The system
+  remembers a disk and each of its parts apart, so what was written to a part isn't seen in the disk.
 - *Done* of a disk image MUST mean that the server read it back from the disk itself, and not from memory, and that it
   was what the application gave.
 - A server MUST refuse every other change to a disk that has one that was cut off, until that is finished, reversed or
