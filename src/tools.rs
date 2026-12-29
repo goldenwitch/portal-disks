@@ -122,18 +122,40 @@ impl Format {
         sector: u64,
         stop: &AtomicBool,
     ) -> Result<(), Refused> {
+        self.run_to_make(file, name, (start, sector), false, stop)
+    }
+
+    fn run_to_make(
+        self,
+        file: &Path,
+        name: &str,
+        (start, sector): (u64, u64),
+        trial: bool,
+        stop: &AtomicBool,
+    ) -> Result<(), Refused> {
         let (size, before) = (sector.to_string(), (start / sector).to_string());
         // What is past the most that the filesystem has room for is left out.
         let name = |most: usize| &name[..name.floor_char_boundary(most)];
         let made = match self {
             Self::Ext4 => run(
                 "mke2fs",
-                &["-q", "-F", "-t", "ext4", "-b", "4096", "-L", name(16)],
+                &[
+                    if trial { "-n" } else { "-q" },
+                    "-q",
+                    "-F",
+                    "-t",
+                    "ext4",
+                    "-b",
+                    "4096",
+                    "-L",
+                    name(16),
+                ],
                 file,
                 stop,
             ),
             Self::Ntfs => {
                 let with = [
+                    if trial { "-n" } else { "-Q" },
                     "-Q",
                     "-F",
                     "-q",
@@ -151,7 +173,17 @@ impl Format {
                 run("mkntfs", &with, file, stop)
             }
             Self::Fat => {
-                let name = name(11).to_uppercase();
+                // It takes only these, and what it wouldn't take is a line below.
+                let takes = |c: char| {
+                    c.is_ascii_uppercase() || c.is_ascii_digit() || " !#$%&'()-@^_`{}~".contains(c)
+                };
+                let name: String = name(11)
+                    .to_uppercase()
+                    .chars()
+                    .map(|c| if takes(c) { c } else { '_' })
+                    .take(11)
+                    .collect();
+                let name = name.trim();
                 let with = [
                     "-S",
                     &size,
@@ -160,12 +192,38 @@ impl Format {
                     "-g",
                     "255/63",
                     "-n",
-                    if name.is_empty() { "NO NAME" } else { &name },
+                    if name.is_empty() { "NO NAME" } else { name },
                 ];
                 run("mkfs.fat", &with, file, stop)
             }
         };
         made.map(drop).map_err(|(_, refused)| refused)
+    }
+
+    /// Checks that a tool is there and would make one so, before anything is erased for it.
+    pub(crate) fn would_make(
+        self,
+        among: &Path,
+        length: u64,
+        name: &str,
+        place: (u64, u64),
+        stop: &AtomicBool,
+    ) -> Result<(), Refused> {
+        let failed = |error: std::io::Error| Refused::Failed(error.to_string());
+        let path = among.join(format!("portal-disks-{}.trial", crate::Name::new()));
+        let file = std::fs::File::create_new(&path).map_err(failed)?;
+        // A file with nothing in it takes no room. FAT's tool has no trial run, and would fill the tables of a large one.
+        let length = if self == Self::Fat {
+            length.min(1 << 30)
+        } else {
+            length
+        };
+        let made = file
+            .set_len(length)
+            .map_err(failed)
+            .and_then(|()| self.run_to_make(&path, name, place, true, stop));
+        let _ = std::fs::remove_file(&path);
+        made
     }
 
     /// Whether it can be changed as it is.

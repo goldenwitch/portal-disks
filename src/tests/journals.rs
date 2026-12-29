@@ -69,3 +69,17 @@ fn a_folder_in_memory_is_no_place_for_a_journal() {
     fs::remove_dir("/dev/shm/portal-disks-test").expect("empty");
     assert!(error.to_string().contains("in memory"), "{error}");
 }
+
+#[test]
+fn records_that_come_at_once_are_all_kept() {
+    let (folder, journal) = journal();
+    let name = Name::new();
+    // One of a session that was lost, and one of the next, which know nothing of each other.
+    let other = FolderJournal::at(folder.path().join("journal")).expect("a journal");
+    std::thread::scope(|threads| {
+        for journal in [&journal, &other] {
+            threads.spawn(|| (0..40_u8).for_each(|n| journal.add(name, &[n; 100]).expect("added")));
+        }
+    });
+    assert_eq!(journal.records(name).expect("read").len(), 80);
+}

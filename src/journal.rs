@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// What both computers know a change by.
@@ -119,6 +119,16 @@ impl FolderJournal {
         self.folder.join(format!("{change}.{ENDING}"))
     }
 
+    /// Waits until no one else changes the journal, for as long as this is held. Another session's can still be at it.
+    fn alone(&self) -> io::Result<File> {
+        let lock = File::options()
+            .create(true)
+            .append(true)
+            .open(self.folder.join("lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
     /// Has the disk keep which files there are.
     fn keep(&self) -> io::Result<()> {
         // Windows has no such thing for a folder, and keeps the name with the file.
@@ -185,11 +195,17 @@ impl Journal for FolderJournal {
     }
 
     fn add(&self, change: Name, record: &[u8]) -> io::Result<()> {
+        let _alone = self.alone()?;
         let path = self.file(change);
         let (_, end) = whole(&read(&path)?);
-        let mut file = File::options().create(true).append(true).open(&path)?;
+        let mut file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
         // One that was cut off would hide those after it.
         file.set_len(end as u64)?;
+        file.seek(SeekFrom::Start(end as u64))?;
         let length = u32::try_from(record.len()).map_err(io::Error::other)?;
         let head = [length, crc32fast::hash(record)].map(u32::to_le_bytes);
         file.write_all(&[head.as_flattened(), record].concat())?;
@@ -198,6 +214,7 @@ impl Journal for FolderJournal {
     }
 
     fn erase(&self, change: Name) -> io::Result<()> {
+        let _alone = self.alone()?;
         match fs::remove_file(self.file(change)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => self.keep(),

@@ -177,6 +177,12 @@ impl Disk {
         if self.also.is_some() {
             return Err(Why::OnlyWhole);
         }
+        // Something that has the disk as a whole can have any of it, and so has what the system still sees where the table has nothing. A
+        // program that only has it open can be one that watches it.
+        let holds_all = |by: &&Use| !matches!(by, Use::Open(_));
+        if let Some(by) = self.uses.iter().find(holds_all) {
+            return Err(Why::InUse(by.clone()));
+        }
         let asleep = |part: &&Part| part.holds == Holds::Swap { asleep: true };
         let sleeper = self.parts().find(asleep).map(|part| part.number);
         let number = match change {
@@ -184,6 +190,7 @@ impl Disk {
                 if sleeper.is_some() {
                     return Err(Why::Asleep);
                 }
+                self.is_free(*start, *length)?;
                 return self.has_room(*start, *length);
             }
             Change::Delete { number }
@@ -198,9 +205,11 @@ impl Disk {
         if let Some(why) = &part.protected {
             return Err(Why::Protected(why.clone()));
         }
-        if let Some(by) = part.uses.first() {
-            return Err(Why::InUse(by.clone()));
-        }
+        let reaches = match change {
+            Change::Resize { length, .. } => part.length.max(*length),
+            _ => part.length,
+        };
+        self.is_free(part.start, reaches)?;
         if sleeper.is_some_and(|sleeper| sleeper != number) {
             return Err(Why::Asleep);
         }
@@ -240,6 +249,16 @@ impl Disk {
             },
             _ => self.fits(change, part.length),
         }
+    }
+
+    /// Whether nothing uses a part that has any of these bytes. In some tables, one part lies in another.
+    pub(crate) fn is_free(&self, start: u64, length: u64) -> Result<(), Why> {
+        let end = start.saturating_add(length);
+        let mut there = self
+            .parts()
+            .filter(|part| part.start < end && start < part.start.saturating_add(part.length));
+        let used = there.find_map(|part| part.uses.first());
+        used.map_or(Ok(()), |by| Err(Why::InUse(by.clone())))
     }
 
     fn fits(&self, change: &Change, room: u64) -> Result<(), Why> {

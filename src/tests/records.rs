@@ -147,6 +147,8 @@ fn the_records_together_say_where_a_change_is() {
         stretches: vec![(4, [4; 32]), (8, [7; 32])],
     };
     assert_eq!(of(&again), is_erasing(far, None));
+    // One that comes late changes nothing.
+    assert_eq!(of(&[begun, ready, done, ready]), of(&[begun, ready, done]));
     for nonsense in [
         &[ready][..],
         &[most],

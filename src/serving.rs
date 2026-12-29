@@ -83,7 +83,7 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
         .on_all(|taking, _| async move {
             taking.all.store(true, Ordering::Relaxed);
             taking
-                .feed(Fed::All(taking.next.load(Ordering::Relaxed)))
+                .feed(Fed::All(taking.feed, taking.next.load(Ordering::Relaxed)))
                 .await;
         })
         .on_end(|taking, _| async move {

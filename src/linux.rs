@@ -10,6 +10,7 @@ use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use crate::bytes::Bytes;
 use crate::disk::Use;
@@ -281,6 +282,53 @@ fn unescaped(path: &str) -> String {
     String::from_utf8_lossy(&whole).into_owned()
 }
 
+impl Linux {
+    /// Tells the kernel of a disk's parts once, and says whether it has them as the table does.
+    fn tells_the_system(&self, name: &str) -> bool {
+        let disk = self.device(name);
+        let known = || self.known(name, &[]);
+        let table = self
+            .open(name)
+            .and_then(|disk| crate::table::read(&*disk, known().sector));
+        let mut wanted: Vec<_> = match table {
+            Ok(Table::Gpt(entries) | Table::Mbr(entries)) => entries
+                .iter()
+                .map(|entry| (entry.number, entry.start, entry.length))
+                .collect(),
+            Ok(_) => Vec::new(),
+            Err(_) => return false,
+        };
+        let has = |part: &KnownPart| (part.number, part.start, part.length);
+        // The kernel is told of each part by itself, which can be done though another is mounted. One that is gone goes first, as
+        // another can be in its place.
+        for part in known()
+            .parts
+            .iter()
+            .filter(|part| !wanted.contains(&has(part)))
+        {
+            let number = part.number.to_string();
+            tell_the_system("partx", &["--delete", "--nr", &number], &disk);
+        }
+        if !wanted.is_empty() {
+            tell_the_system("partx", &["--update"], &disk);
+        }
+        // What it has read of a part before is from before.
+        for part in known().parts {
+            tell_the_system("blockdev", &["--flushbufs"], &self.device(&part.name));
+        }
+        // It has an extended part too, whose length it says is of two sectors at most.
+        let mut now: Vec<_> = known()
+            .parts
+            .iter()
+            .filter(|part| part.length > 1024)
+            .map(has)
+            .collect();
+        now.sort_unstable();
+        wanted.sort_unstable();
+        now == wanted
+    }
+}
+
 impl Computer for Linux {
     fn disks(&self) -> Result<Vec<Known>, String> {
         let all = names(&self.path("sys/block")).map_err(|error| words(&error))?;
@@ -352,47 +400,16 @@ impl Computer for Linux {
         if self.root != Path::new("/") {
             return true;
         }
-        let disk = self.device(name);
-        let known = || self.known(name, &[]);
-        let table = self
-            .open(name)
-            .and_then(|disk| crate::table::read(&*disk, known().sector));
-        let mut wanted: Vec<_> = match table {
-            Ok(Table::Gpt(entries) | Table::Mbr(entries)) => entries
-                .iter()
-                .map(|entry| (entry.number, entry.start, entry.length))
-                .collect(),
-            Ok(_) => Vec::new(),
-            Err(_) => return false,
-        };
-        let has = |part: &KnownPart| (part.number, part.start, part.length);
-        // The kernel is told of each part by itself, which can be done though another is mounted. One that is gone goes first, as
-        // another can be in its place.
-        for part in known()
-            .parts
-            .iter()
-            .filter(|part| !wanted.contains(&has(part)))
-        {
-            let number = part.number.to_string();
-            tell_the_system("partx", &["--delete", "--nr", &number], &disk);
+        // Other programs look at a disk that has changed too, and can be in the way for a moment.
+        for again in 0..30 {
+            if again > 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if self.tells_the_system(name) {
+                return true;
+            }
         }
-        if !wanted.is_empty() {
-            tell_the_system("partx", &["--update"], &disk);
-        }
-        // What it has read of a part before is from before.
-        for part in known().parts {
-            tell_the_system("blockdev", &["--flushbufs"], &self.device(&part.name));
-        }
-        // It has an extended part too, whose length it says is of two sectors at most.
-        let mut now: Vec<_> = known()
-            .parts
-            .iter()
-            .filter(|part| part.length > 1024)
-            .map(has)
-            .collect();
-        now.sort_unstable();
-        wanted.sort_unstable();
-        now == wanted
+        false
     }
 }
 
