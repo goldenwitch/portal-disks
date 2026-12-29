@@ -2,6 +2,7 @@
 //! The computer that has the disks.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -11,12 +12,32 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::bytes::{Bytes, Within};
+use crate::change::{Change, Target};
+use crate::changer::{Changer, Protects};
 use crate::disk::{Disk, Etag, Has, Holds, Part, Space, Table, Use};
 use crate::disks::{self, list};
-use crate::{holds, table};
+use crate::engine::Device;
+use crate::journal::{Journal, Name};
+use crate::later::cut;
+use crate::{holds, serving, table};
 
 /// The server's bindings for one session, which the application passes with its own.
-pub type ServerBindings = disks::server::Bindings<()>;
+pub type ServerBindings =
+    disks::server::Bindings<(), (), (), crate::serving::Taking, Arc<[u8]>, (), (), (), (), ()>;
+
+/// The most bytes that are held back in memory, unless the application says otherwise.
+const MOST: u64 = 512 << 20;
+
+/// A change that is under way.
+#[derive(Clone, Debug)]
+pub struct UnderWay {
+    pub name: Name,
+    pub target: Target,
+    pub change: Change,
+    /// How many bytes are done, and of how many, which is 0 if that isn't known.
+    pub done: u64,
+    pub of: u64,
+}
 
 /// How long a disk has to be read. One that takes longer is listed as not read.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -40,7 +61,9 @@ pub(crate) struct Known {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct KnownPart {
     pub(crate) name: String,
+    pub(crate) number: u64,
     pub(crate) start: u64,
+    pub(crate) length: u64,
     pub(crate) uses: Vec<Use>,
 }
 
@@ -50,12 +73,28 @@ pub(crate) trait Computer: Send + Sync + 'static {
     /// Whether something has a disk or a part for itself.
     fn is_held(&self, name: &str) -> bool;
     fn open(&self, name: &str) -> std::io::Result<Box<dyn Bytes>>;
+    /// Opens a disk to change it.
+    fn to_change(&self, name: &str) -> std::io::Result<Arc<dyn Device>>;
+    /// Has a disk, or the part of it that starts at `part`, for the library alone until what this gives is dropped.
+    fn claim(&self, name: &str, part: Option<u64>) -> std::io::Result<Box<dyn Send>>;
+    /// Has the system see a disk's parts as they are now, and says whether it does.
+    fn take_up(&self, name: &str) -> bool;
 }
 
-/// Lets clients see this computer's disks. One serves every session.
+/// A disk as a listing has it.
+pub(crate) fn listed(computer: &dyn Computer, known: Known) -> Disk {
+    let unread = known.clone();
+    disk(look(computer, known).unwrap_or_else(|why| Looked::unread(unread, why)))
+}
+
+/// Lets clients see and change this computer's disks. One serves every session.
 #[derive(Clone)]
 pub struct Server {
     computer: Arc<dyn Computer>,
+    changer: Arc<Changer>,
+    protects: Protects,
+    most: u64,
+    among: PathBuf,
     /// A turn at each disk, by its name. A read that has begun goes on though no one waits for it, so one that
     /// doesn't answer would otherwise take up a thread for every listing.
     pub(crate) turns: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -63,24 +102,103 @@ pub struct Server {
 
 impl Server {
     /// The computer that this program runs on. It needs root, to read the disks.
-    #[cfg(target_os = "linux")]
     #[must_use]
     pub fn new() -> Self {
         Self::of(crate::linux::Linux::at("/"))
     }
 
     pub(crate) fn of(computer: impl Computer) -> Self {
+        Self::with(
+            Arc::new(computer),
+            Arc::new(|_, _| None),
+            MOST,
+            std::env::temp_dir(),
+        )
+    }
+
+    fn with(computer: Arc<dyn Computer>, protects: Protects, most: u64, among: PathBuf) -> Self {
+        let changer = Changer::new(computer.clone(), protects.clone(), most, among.clone());
         Self {
-            computer: Arc::new(computer),
+            computer,
+            changer: Arc::new(changer),
+            protects,
+            most,
+            among,
             turns: Arc::default(),
         }
+    }
+
+    /// Asks `protects` before each change whether the disk, and then the part if it is to one, may be changed. It says why if not.
+    /// This is for before the first session.
+    #[must_use]
+    pub fn protecting(
+        self,
+        protects: impl Fn(&Disk, Option<&Part>) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with(self.computer, Arc::new(protects), self.most, self.among)
+    }
+
+    /// Holds back `most` bytes at most, in memory. A resize that has to hold back more isn't done. It is 512 MiB otherwise. This is for before the first
+    /// session.
+    #[must_use]
+    pub fn holding(self, most: u64) -> Self {
+        Self::with(self.computer, self.protects, most, self.among)
+    }
+
+    /// Attaches the journal, in place of any before it. No change is made without one.
+    pub fn attach(&self, journal: impl Journal + 'static) {
+        self.changer.attach(Some(Arc::new(journal)));
+    }
+
+    /// Goes on without a journal, as once the session that it was reached by is over. Changes that are under way wait for the next.
+    pub fn detach(&self) {
+        self.changer.attach(None);
+    }
+
+    /// The changes that are under way, to tell a person what a restart would cut off.
+    #[must_use]
+    pub fn under_way(&self) -> Vec<UnderWay> {
+        let works = self.changer.under_way().into_iter().map(|(name, work)| {
+            let (done, of) = work.progress();
+            UnderWay {
+                name,
+                target: work.target.clone(),
+                change: work.change.clone(),
+                done,
+                of,
+            }
+        });
+        works.collect()
+    }
+
+    /// Begins no change any more, stops those that can be stopped, and returns once none is under way, so that the computer can restart.
+    pub async fn close(&self) {
+        self.changer.close();
+        while !self.changer.under_way().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Takes changes again, if the computer didn't restart after all.
+    pub fn open(&self) {
+        self.changer.open();
     }
 
     /// Its bindings, which the application passes with its own as it starts its side.
     #[must_use]
     pub fn bindings(&self) -> ServerBindings {
         let server = self.clone();
+        let kinds = serving::kinds(&self.changer);
         disks::server::Bindings {
+            change: kinds.change,
+            changes: kinds.changes,
+            erase: kinds.erase,
+            image: kinds.image,
+            keep: kinds.keep,
+            range: kinds.range,
+            recall: kinds.recall,
+            settle: kinds.settle,
+            which: kinds.which,
             list: list::Server::new(list::ServerSources {
                 context: |_| (),
                 listing: move |_, _| Lister(server.list(), Vec::new().into_iter()),
@@ -157,17 +275,11 @@ impl Server {
         };
         let read = tokio::time::timeout(PATIENCE, read).await;
         let read = read.unwrap_or_else(|_| Err("it doesn't answer".to_owned()));
-        let looked = read.unwrap_or_else(|why| Looked {
-            known,
-            has: Has::Whole(Holds::Unread(why)),
-            also: None,
-            marks: Vec::new(),
-        });
+        let looked = read.unwrap_or_else(|why| Looked::unread(known, why));
         disk(looked)
     }
 }
 
-#[cfg(target_os = "linux")]
 impl Default for Server {
     fn default() -> Self {
         Self::new()
@@ -180,6 +292,17 @@ struct Looked {
     also: Option<Holds>,
     /// The identifiers of what is on it.
     marks: Vec<u8>,
+}
+
+impl Looked {
+    fn unread(known: Known, why: String) -> Self {
+        Self {
+            known,
+            has: Has::Whole(Holds::Unread(why)),
+            also: None,
+            marks: Vec::new(),
+        }
+    }
 }
 
 /// Adds what the system doesn't name, but has a part or the disk. A disk whose part is in use is never free itself, which says no more.
@@ -369,11 +492,6 @@ fn etag(disk: &Disk, marks: &[u8]) -> Etag {
             .finalize()
             .into(),
     )
-}
-
-/// `text`, as far as a field of `most` bytes has room for it.
-fn cut(text: &str, most: usize) -> String {
-    text[..text.floor_char_boundary(most)].to_owned()
 }
 
 /// The messages that say all of a disk.

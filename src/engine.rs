@@ -15,13 +15,13 @@ const MIB: u64 = 1 << 20;
 pub(crate) const SECTOR: usize = 512;
 
 /// How much of a disk image is told to the journal at a time.
-pub(crate) const STRETCH: u64 = 64 * MIB;
+pub(crate) const STRETCH: u64 = 16 * MIB;
 
 /// The first bytes of a note, before the change's name.
 pub(crate) const NOTE: &[u8; 32] = b"Portal Disks: changed in part.\r\n";
 
 /// A disk to change.
-pub(crate) trait Device: Bytes {
+pub(crate) trait Device: Bytes + Send + Sync {
     fn write_at(&self, bytes: &[u8], at: u64) -> io::Result<()>;
     /// Has the disk keep all that was written, past its own memory.
     fn keep(&self) -> io::Result<()>;
@@ -74,9 +74,11 @@ pub(crate) enum Record {
     Safe(u64, [u8; 32]),
     /// All else is there, and this belongs in the note's place.
     Belongs(Vec<u8>),
+    /// The first MiB of a disk image, which isn't on the disk until the end.
+    First(Vec<u8>),
     Done(Vec<u8>),
     /// And why.
-    NotDone(String),
+    NotDone(Vec<u8>),
 }
 
 /// Why a change went no further.
@@ -336,6 +338,21 @@ impl<'a> Erasing<'a> {
         Ok(Some(erasing))
     }
 
+    /// The same, with another way to the journal.
+    pub(crate) fn with<'b>(self, journal: &'b dyn Journal) -> Erasing<'b>
+    where
+        'a: 'b,
+    {
+        Erasing {
+            disk: self.disk,
+            journal,
+            name: self.name,
+            from: self.from,
+            length: self.length,
+            far: self.far,
+        }
+    }
+
     /// Tells the journal that it may be written as far as `most`, before anything is.
     pub(crate) fn allow(&mut self, most: u64) -> Result<(), Stopped> {
         if most > self.far.most {
@@ -517,7 +534,11 @@ impl Record {
             }
             Self::NotDone(why) => {
                 to.push(8);
-                bytes(&mut to, why.as_bytes());
+                bytes(&mut to, why);
+            }
+            Self::First(first) => {
+                to.push(9);
+                bytes(&mut to, first);
             }
         }
         to
@@ -550,7 +571,8 @@ impl Record {
             5 => Self::Safe(fields.number()?, fields.bytes()?.try_into().ok()?),
             6 => Self::Belongs(fields.bytes()?),
             7 => Self::Done(fields.bytes()?),
-            8 => Self::NotDone(String::from_utf8(fields.bytes()?).ok()?),
+            8 => Self::NotDone(fields.bytes()?),
+            9 => Self::First(fields.bytes()?),
             _ => return None,
         };
         fields.0.is_empty().then_some(record)
@@ -580,7 +602,7 @@ pub(crate) enum State {
     },
     NotDone {
         asked: Vec<u8>,
-        why: String,
+        why: Vec<u8>,
     },
 }
 
@@ -634,6 +656,7 @@ impl State {
                             far.safe = safe;
                         }
                         Record::Belongs(belongs) => now = Some(belongs),
+                        Record::First(_) => {}
                         _ => return None,
                     }
                     Self::Erasing {

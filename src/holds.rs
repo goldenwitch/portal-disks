@@ -266,3 +266,13 @@ fn fat_name(bytes: &dyn Bytes, start: &[u8]) -> Option<String> {
     let mut names = entries.filter(|entry| entry[0] != 0xE5 && entry[11] & 0x3F & !0x20 == 0x08);
     names.next().map(|entry| name(&entry[..11]))
 }
+
+/// Whether the first bytes of a disk image have a table for sectors of another size than `sector`.
+pub(crate) fn is_missized(first: &[u8], sector: u64) -> bool {
+    let has = |sector: u64| {
+        first
+            .get(sector as usize..)
+            .is_some_and(|rest| rest.starts_with(b"EFI PART"))
+    };
+    !has(sector) && crate::table::SECTORS.into_iter().any(has)
+}

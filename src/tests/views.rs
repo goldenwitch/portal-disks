@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: BUSL-1.1
+//! The filesystems' own tools, on views of a part of a disk that is a file.
+
+use std::fs::File;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use super::MIB;
+use crate::Format;
+use crate::bytes::Bytes;
+use crate::engine::{Device, Piece};
+use crate::linux::Opened;
+use crate::tools::{Refused, run};
+use crate::view::{InUse, View};
+
+static NEVER: AtomicBool = AtomicBool::new(false);
+
+struct Disk {
+    folder: tempfile::TempDir,
+    disk: Arc<Opened>,
+}
+
+impl Disk {
+    /// A disk of `mib`, whose bytes are all something.
+    fn new(mib: u64) -> Self {
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join("disk");
+        std::fs::write(&path, vec![0xA5; (mib * MIB) as usize]).expect("made");
+        let disk = Arc::new(Opened::to_change(&path, mib * MIB).expect("opened"));
+        Self { folder, disk }
+    }
+
+    fn view(&self, place: (u64, u64), in_use: InUse) -> View {
+        View::of(
+            self.disk.clone(),
+            place,
+            in_use,
+            64 * MIB,
+            self.folder.path(),
+        )
+        .expect("shown")
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut bytes = vec![0; self.disk.length() as usize];
+        self.disk.read_at(&mut bytes, 0).expect("read");
+        bytes
+    }
+
+    fn write(&self, pieces: &[Piece]) {
+        pieces
+            .iter()
+            .for_each(|piece| self.disk.write_at(&piece.new, piece.at).expect("written"));
+    }
+}
+
+/// A file of 3 MiB in a filesystem, put there or read from there.
+fn put(kind: Format, file: &Path, from: &Path) {
+    let from = from.to_str().expect("text");
+    let done = match kind {
+        Format::Ntfs => Command::new("ntfscp")
+            .args(["-f", "-q"])
+            .arg(file)
+            .args([from, "a"])
+            .output(),
+        _ => Command::new("debugfs")
+            .args(["-w", "-R", &format!("write {from} a")])
+            .arg(file)
+            .output(),
+    };
+    assert!(done.expect("run").status.success());
+}
+
+fn get(kind: Format, file: &Path) -> Vec<u8> {
+    match kind {
+        Format::Ntfs => run("ntfscat", &["-f", "FILE", "a"], file, &NEVER).expect("read"),
+        _ => run("debugfs", &["-R", "cat a"], file, &NEVER).expect("read"),
+    }
+}
+
+/// A part of 40 MiB, from the tenth on, with a filesystem that has one file.
+fn with_a_file(kind: Format) -> (Disk, Vec<u8>) {
+    let disk = Disk::new(60);
+    let view = disk.view((10 * MIB, 40 * MIB), InUse::none(40 * MIB));
+    kind.make(&view.file(), "Größe", 10 * MIB, 512, &NEVER)
+        .expect("made");
+    let from = disk.folder.path().join("a");
+    let bytes: Vec<u8> = (0..3 * MIB).map(|n| (n % 251) as u8).collect();
+    std::fs::write(&from, &bytes).expect("written");
+    put(kind, &view.file(), &from);
+    assert!(view.written() > 3 * MIB);
+    assert_eq!(view.held().expect("read"), []);
+    drop(view);
+    (disk, bytes)
+}
+
+#[test]
+fn a_filesystem_is_made_where_nothing_was_and_touches_nothing_else() {
+    for kind in [Format::Ntfs, Format::Ext4] {
+        let (disk, bytes) = with_a_file(kind);
+        let all = disk.bytes();
+        let around = [&all[..10 * MIB as usize], &all[50 * MIB as usize..]].concat();
+        assert!(around.iter().all(|&byte| byte == 0xA5));
+        let view = disk.view((10 * MIB, 40 * MIB), InUse::all());
+        assert!(get(kind, &view.file()) == bytes);
+        assert_eq!((view.written(), view.held().expect("read").len()), (0, 0));
+    }
+}
+
+#[test]
+fn a_filesystem_is_as_it_was_until_what_is_held_back_is_written() {
+    for kind in [Format::Ntfs, Format::Ext4] {
+        let (disk, bytes) = with_a_file(kind);
+        let place = (10 * MIB, 40 * MIB);
+        let look = disk.view(place, InUse::all());
+        kind.check(&look.file(), &NEVER).expect("whole");
+        let least = kind.smallest(&look.file(), &NEVER).expect("a size");
+        assert!((3 * MIB..30 * MIB).contains(&least), "{kind:?} {least}");
+        let in_use = kind.in_use(&look.file(), place.1, &NEVER).expect("known");
+        // The file, and what the filesystem has for itself.
+        assert!(
+            (3 * MIB..30 * MIB).contains(&in_use.bytes(0, place.1)),
+            "{kind:?}"
+        );
+        drop(look);
+
+        let before = disk.bytes();
+        let view = disk.view(place, in_use.clone());
+        if kind == Format::Ext4 {
+            Format::mend(&view.file(), &NEVER).expect("mended");
+        }
+        kind.resize(&view.file(), 30 * MIB, &NEVER)
+            .expect("resized");
+        let pieces = view.held().expect("read");
+        assert!(!pieces.is_empty());
+        drop(view);
+        // All that the old one had is there still.
+        let after = disk.bytes();
+        for block in 0..place.1 / 4096 {
+            let at = (place.0 + block * 4096) as usize..(place.0 + (block + 1) * 4096) as usize;
+            assert!(
+                !in_use.has(block) || before[at.clone()] == after[at],
+                "{kind:?} {block}"
+            );
+        }
+        let old = disk.view(place, InUse::all());
+        kind.check(&old.file(), &NEVER).expect("as it was");
+        assert!(get(kind, &old.file()) == bytes);
+        drop(old);
+
+        disk.write(&pieces);
+        let new = disk.view((place.0, 30 * MIB), InUse::all());
+        assert!(get(kind, &new.file()) == bytes);
+        assert!(
+            disk.bytes()[50 * MIB as usize..]
+                .iter()
+                .all(|&byte| byte == 0xA5)
+        );
+        // Windows has to look at it before it is changed again.
+        let again = kind.check(&new.file(), &NEVER);
+        assert_eq!(
+            again,
+            if kind == Format::Ntfs {
+                Err(Refused::Unchecked)
+            } else {
+                Ok(())
+            }
+        );
+    }
+}
+
+#[test]
+fn a_fat_filesystem_fits_the_disk_that_it_is_on() {
+    let disk = Disk::new(20);
+    let view = disk.view((8 * MIB, 12 * MIB), InUse::none(12 * MIB));
+    Format::Fat
+        .make(&view.file(), "stick", 8 * MIB, 4096, &NEVER)
+        .expect("made");
+    let first = &disk.bytes()[8 * MIB as usize..];
+    assert_eq!(first[11..13], [0, 16]);
+    assert_eq!(first[28..32], 2048_u32.to_le_bytes());
+    assert!(first.windows(11).any(|bytes| bytes == b"STICK      "));
+}
+
+#[test]
+fn a_view_that_fails_says_why() {
+    let disk = Disk::new(20);
+    let small = View::of(
+        disk.disk.clone(),
+        (0, 20 * MIB),
+        InUse::all(),
+        8192,
+        disk.folder.path(),
+    )
+    .expect("shown");
+    let made = Format::Ext4.make(&small.file(), "", 0, 512, &NEVER);
+    assert!(matches!(made, Err(Refused::Failed(_))), "{made:?}");
+    assert!(matches!(small.failed(), Some(crate::view::Failed::TooMuch)));
+    assert_eq!(small.held().expect("read").len(), 2);
+    assert!(disk.bytes().iter().all(|&byte| byte == 0xA5));
+}
+
+#[test]
+fn a_tool_that_is_stopped_or_missing_says_so() {
+    let file = tempfile::NamedTempFile::new().expect("a file");
+    let stop = AtomicBool::new(true);
+    assert_eq!(
+        run("tail", &["-f"], file.path(), &stop)
+            .expect_err("stopped")
+            .1,
+        Refused::Stopped
+    );
+    let missing = run("no-such-tool", &[], file.path(), &NEVER)
+        .expect_err("missing")
+        .1;
+    assert_eq!(missing, Refused::Missing("no-such-tool".to_owned()));
+}
+
+#[test]
+fn what_is_read_back_is_what_was_written() {
+    // On a filesystem that can be read past the system's memory, where there is one.
+    let folder = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("a folder");
+    let path = folder.path().join("disk");
+    File::create(&path)
+        .expect("made")
+        .set_len(MIB)
+        .expect("made");
+    let disk = Opened::to_change(&path, MIB).expect("opened");
+    let bytes: Vec<u8> = (0..9000).map(|n| (n % 241) as u8).collect();
+    for at in [0, 512, 4096, 5000, MIB - 9000] {
+        disk.write_at(&bytes, at)
+            .and_then(|()| disk.keep())
+            .expect("written");
+        let mut back = vec![0; 9000];
+        disk.read_back(&mut back, at).expect("read");
+        assert!(back == bytes, "{at}");
+    }
+    assert!(disk.read_back(&mut [0; 512], MIB).is_err());
+}

@@ -2,18 +2,41 @@
 //! The computer that the person is at.
 
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use contracts_behaviors::typed::{Awaited, End, Next};
 use contracts_behaviors::{ConversationId, Refusal, Session};
+use tokio::sync::mpsc;
 
+use crate::asking;
 use crate::disk::{Disk, Etag, Has, Holds, Part, Space, Table, Use};
 use crate::disks::{self, List, list};
+use crate::journal::{Journal, Name};
 
 /// The client's bindings for one session, which the application passes with its own.
-pub type ClientBindings = disks::client::Bindings<()>;
+pub type ClientBindings = disks::client::Bindings<
+    (),
+    (),
+    Name,
+    Mutex<Option<mpsc::Receiver<disks::image::Sending>>>,
+    crate::asking::Coming,
+    (),
+    (),
+    Name,
+    (),
+    (),
+>;
 
 /// What running the client's bindings gives [`Client::new`].
-pub type ClientKinds<S> = disks::client::Kinds<S, ()>;
+pub type ClientKinds<S> = disks::client::Kinds<
+    S,
+    (),
+    (),
+    Mutex<Option<mpsc::Receiver<disks::image::Sending>>>,
+    (),
+    (),
+    (),
+>;
 
 /// The most messages of a listing, and the most bytes of text in them. No server of this library's comes near them, and one that sends
 /// without end is stopped at them.
@@ -30,12 +53,27 @@ impl<S: Session> Clone for Client<S> {
 }
 
 impl<S: Session> Client<S> {
-    /// The bindings, which the application passes with its own as it starts its side.
+    /// The bindings, which the application passes with its own as it starts its side. `journal` is one that it keeps on this
+    /// computer for the server, if it does.
     #[must_use]
-    pub fn bindings() -> ClientBindings {
+    pub fn bindings(journal: Option<Arc<dyn Journal>>) -> ClientBindings {
+        let kinds = asking::kinds(journal);
         disks::client::Bindings {
+            change: disks::change::Client::new(),
+            changes: disks::changes::Client::new(),
+            erase: kinds.erase,
+            image: kinds.image,
+            keep: kinds.keep,
             list: list::Client::new(),
+            range: disks::range::Client::new(),
+            recall: kinds.recall,
+            settle: disks::settle::Client::new(),
+            which: kinds.which,
         }
+    }
+
+    pub(crate) fn kinds(&self) -> &ClientKinds<S> {
+        &self.0
     }
 
     /// The client, from what running its bindings gave.
@@ -322,7 +360,7 @@ pub(crate) fn text(said: &list::Received) -> usize {
 }
 
 /// `text` from the other computer, with what would change how the text around it is shown replaced.
-fn shown(text: &str) -> String {
+pub(crate) fn shown(text: &str) -> String {
     let changes = |c: char| {
         c.is_control()
             || matches!(c, '\u{61c}' | '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')

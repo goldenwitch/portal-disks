@@ -57,7 +57,7 @@ impl fmt::Debug for Name {
 /// they mean nothing to anything else.
 ///
 /// Its calls can block. One that fails is made again, for as long as the change waits.
-pub trait Journal: Send + Sync + 'static {
+pub trait Journal: Send + Sync {
     /// The changes that it has records of.
     ///
     /// # Errors

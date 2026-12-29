@@ -12,10 +12,24 @@ use super::{MIB, listed};
 use crate::linux::Linux;
 use crate::{Disk, Has, Holds, NotListed, Part, Server, Space, Table, Use};
 
-struct Computer(tempfile::TempDir);
+pub(super) struct Computer(tempfile::TempDir);
+
+/// Runs a tool, whatever comes of it.
+pub(super) fn tool(tool: &str, with: &[&str]) -> std::process::Output {
+    let path = format!(
+        "{}:/usr/sbin:/sbin",
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let ran = Command::new(tool)
+        .args(with)
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .output();
+    ran.unwrap_or_else(|error| panic!("{tool}: {error}"))
+}
 
 /// Runs a tool, with `input`.
-fn run(tool: &str, with: &[&str], input: &str) {
+pub(super) fn run(tool: &str, with: &[&str], input: &str) {
     // The system tools aren't on every user's path.
     let path = format!(
         "{}:/usr/sbin:/sbin",
@@ -43,7 +57,11 @@ fn run(tool: &str, with: &[&str], input: &str) {
 }
 
 impl Computer {
-    fn new() -> Self {
+    pub(super) fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    pub(super) fn new() -> Self {
         let made = Self(tempfile::tempdir().expect("a folder"));
         for folder in ["sys/block", "proc/self", "dev"] {
             fs::create_dir_all(made.0.path().join(folder)).expect("made");
@@ -51,14 +69,14 @@ impl Computer {
         made
     }
 
-    fn put(&self, path: &str, text: impl AsRef<[u8]>) {
+    pub(super) fn put(&self, path: &str, text: impl AsRef<[u8]>) {
         let path = self.0.path().join(path);
         fs::create_dir_all(path.parent().expect("a folder")).expect("made");
         fs::write(path, text).expect("written");
     }
 
     /// Plugs in a disk of so many MiB, on the way `device` to it, and gives where its bytes are.
-    fn disk(&self, name: &str, mib: u64, device: &str) -> PathBuf {
+    pub(super) fn disk(&self, name: &str, mib: u64, device: &str) -> PathBuf {
         let at = self.0.path().join("sys/devices").join(device);
         fs::create_dir_all(&at).expect("made");
         self.put(
@@ -75,7 +93,7 @@ impl Computer {
     }
 
     /// The kernel's own idea of a part.
-    fn part(&self, disk: &str, name: &str, start: u64, numbers: &str) {
+    pub(super) fn part(&self, disk: &str, name: &str, start: u64, numbers: &str) {
         let at = format!("sys/block/{disk}/{name}");
         self.put(&format!("{at}/partition"), "1\n");
         self.put(&format!("{at}/start"), format!("{}\n", start / 512));
@@ -86,19 +104,19 @@ impl Computer {
         listed(&Server::of(Linux::at(self.0.path()))).await
     }
 
-    async fn only(&self) -> Disk {
+    pub(super) async fn only(&self) -> Disk {
         let mut disks = self.list().await.expect("listed");
         assert_eq!(disks.len(), 1, "{disks:?}");
         disks.remove(0)
     }
 }
 
-fn text(path: &Path) -> &str {
+pub(super) fn text(path: &Path) -> &str {
     path.to_str().expect("text")
 }
 
 /// Has a tool make a filesystem of `mib`, and writes it to a disk from `at` on.
-fn fill(disk: &Path, at: u64, mib: u64, tool: &str, with: &[&str]) {
+pub(super) fn fill(disk: &Path, at: u64, mib: u64, tool: &str, with: &[&str]) {
     let made = tempfile::NamedTempFile::new().expect("a file");
     made.as_file().set_len(mib * MIB).expect("made");
     run(tool, &[with, &[text(made.path())]].concat(), "");
@@ -110,13 +128,13 @@ fn fill(disk: &Path, at: u64, mib: u64, tool: &str, with: &[&str]) {
     write(disk, at, &bytes);
 }
 
-fn write(disk: &Path, at: u64, bytes: &[u8]) {
+pub(super) fn write(disk: &Path, at: u64, bytes: &[u8]) {
     let mut disk = File::options().write(true).open(disk).expect("opened");
     disk.seek(SeekFrom::Start(at)).expect("there");
     disk.write_all(bytes).expect("written");
 }
 
-fn parts(disk: &Disk) -> (Table, Vec<&Part>, Vec<(u64, u64)>) {
+pub(super) fn parts(disk: &Disk) -> (Table, Vec<&Part>, Vec<(u64, u64)>) {
     let Has::Parts(table, spaces) = &disk.has else {
         panic!("{disk:?}")
     };

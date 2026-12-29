@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: BUSL-1.1
+//! Changes from one computer to another, over a session in memory.
+
+use std::fs;
+use std::path::PathBuf;
+
+use contracts_behaviors::testing::{lose, sides_as};
+use contracts_portal::memory::Memory;
+
+use super::MIB;
+use super::made::{Computer, parts, text, tool};
+use crate::linux::Linux;
+use crate::{
+    Change, Client, ClientJournal, Disk, FolderJournal, Format, Is, Name, NotAnswered, Outcome,
+    Said, Server, Why, disks,
+};
+
+const DONE: Outcome = Outcome::Done {
+    windows_checks: false,
+    restart: false,
+};
+
+/// A server with one disk, and a client that keeps the journal.
+struct Pair {
+    computer: Computer,
+    disk: PathBuf,
+    kept: tempfile::TempDir,
+    server: Server,
+}
+
+/// One session between the two.
+struct Joined {
+    client: Client<Memory>,
+    session: Memory,
+    _client: disks::client::Running<Memory, (), (), Images>,
+    _serving: disks::server::Running<Memory, (), std::sync::Arc<[u8]>>,
+}
+
+type Images = std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<disks::image::Sending>>>;
+
+impl Pair {
+    fn new(mib: u64) -> Self {
+        let computer = Computer::new();
+        let disk = computer.disk("sda", mib, "ata1/x");
+        computer.put("sys/block/sda/serial", "S1");
+        let kept = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("a folder");
+        let server = Server::of(Linux::at(computer.path()));
+        Self {
+            computer,
+            disk,
+            kept,
+            server,
+        }
+    }
+
+    async fn join(&self) -> Joined {
+        let sides = sides_as(&disks::contract(), disks::client::SIDE).await;
+        let (client, serving, session) = sides.expect("both sides");
+        let journal = FolderJournal::at(self.kept.path().join("journal")).expect("a journal");
+        let journal = std::sync::Arc::new(journal);
+        let client = Client::<Memory>::bindings(Some(journal))
+            .run(client)
+            .expect("the client");
+        let serving = self.server.bindings().run(serving).expect("the server");
+        self.server.attach(ClientJournal::new(serving.kinds()));
+        Joined {
+            client: Client::new(client.kinds()),
+            session,
+            _client: client,
+            _serving: serving,
+        }
+    }
+
+    fn image(&self) -> Vec<u8> {
+        fs::read(&self.disk).expect("read")
+    }
+}
+
+impl Joined {
+    async fn disk(&self) -> Disk {
+        self.client
+            .list()
+            .await
+            .expect("asked")
+            .whole()
+            .await
+            .expect("listed")
+            .remove(0)
+    }
+
+    async fn make(&self, change: Change) -> Outcome {
+        let name = Name::new();
+        let target = self.disk().await.target();
+        let mut changing = self
+            .client
+            .make(name, &target, &change)
+            .await
+            .expect("asked");
+        assert_eq!(changing.name(), name);
+        let outcome = changing.outcome().await.expect("an outcome");
+        self.client.forget(name).await.expect("forgotten");
+        outcome
+    }
+}
+
+fn make(start: u64, length: u64, format: Option<Format>) -> Change {
+    Change::Make {
+        start: start * MIB,
+        length: length * MIB,
+        format,
+        name: "New".to_owned(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_is_divided_from_another_computer() {
+    let pair = Pair::new(100);
+    let joined = pair.join().await;
+    assert_eq!(joined.make(make(1, 60, Some(Format::Ext4))).await, DONE);
+    let target = joined.disk().await.target();
+    let (least, most) = joined.client.range(&target, 1).await.expect("a range");
+    assert!(least < 30 * MIB && most == 98 * MIB, "{least} {most}");
+    assert_eq!(
+        joined.client.range(&target, 2).await,
+        Err(NotAnswered::Refused(Why::NoPart))
+    );
+    assert_eq!(
+        joined
+            .make(Change::Resize {
+                number: 1,
+                length: 30 * MIB
+            })
+            .await,
+        DONE
+    );
+    assert_eq!(joined.make(make(40, 20, Some(Format::Ntfs))).await, DONE);
+    assert_eq!(
+        joined.make(Change::Delete { number: 7 }).await,
+        Outcome::NotDone(Why::NoPart)
+    );
+    let disk = joined.disk().await;
+    let places: Vec<_> = parts(&disk)
+        .1
+        .iter()
+        .map(|part| (part.start / MIB, part.length / MIB))
+        .collect();
+    assert_eq!(places, [(1, 30), (40, 20)]);
+    let said = tool("sgdisk", &["-v", text(&pair.disk)]);
+    assert!(String::from_utf8_lossy(&said.stdout).contains("No problems found"));
+    assert_eq!(joined.client.changes().await, Ok(Vec::new()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_image_goes_on_in_the_next_session() {
+    let pair = Pair::new(80);
+    let image: Vec<u8> = (0..50 * MIB).map(|n| (n % 251) as u8 | 1).collect();
+    let name = Name::new();
+    let change = Change::Image {
+        number: None,
+        length: Some(image.len() as u64),
+        mark: b"v1".to_vec(),
+    };
+    let first = pair.join().await;
+    let target = first.disk().await.target();
+    let mut changing = first
+        .client
+        .make(name, &target, &change)
+        .await
+        .expect("asked");
+    let Ok(Said::Wants { from: 0 }) = changing.next().await else {
+        panic!("it wants the disk image")
+    };
+    let mut feeding = changing.feed().await.expect("fed");
+    feeding
+        .give(&image[..40 * MIB as usize])
+        .await
+        .expect("taken");
+    loop {
+        match changing.next().await.expect("goes on") {
+            Said::Far { done, of } => {
+                assert_eq!(of, Some(50 * MIB));
+                if done >= 32 * MIB {
+                    break;
+                }
+            }
+            Said::Wants { .. } => {}
+            Said::Over(outcome) => panic!("{outcome:?}"),
+        }
+    }
+    // It is under way, and is one change however often it is asked for.
+    let known = first.client.changes().await.expect("told");
+    assert_eq!(
+        (known.len(), known[0].name, known[0].is, &known[0].change),
+        (1, name, Is::UnderWay, &change)
+    );
+    lose(&first.session);
+    assert_eq!(changing.outcome().await, Err(NotAnswered::Lost));
+    while !pair.server.under_way().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    let next = pair.join().await;
+    let known = next.client.changes().await.expect("told");
+    let Is::CutOff {
+        reversible: false,
+        written,
+        most,
+    } = known[0].is
+    else {
+        panic!("{known:?}")
+    };
+    assert_eq!((written, most), (32 * MIB, 32 * MIB));
+    let another = next.make(make(70, 1, None)).await;
+    assert!(matches!(another, Outcome::NotDone(_)), "{another:?}");
+    let mut changing = next.client.finish(name).await.expect("asked");
+    let from = loop {
+        match changing.next().await.expect("goes on") {
+            Said::Wants { from } => break from,
+            Said::Far { .. } => {}
+            Said::Over(outcome) => panic!("{outcome:?}"),
+        }
+    };
+    assert_eq!(from, written);
+    let mut feeding = changing.feed().await.expect("fed");
+    feeding.give(&image[from as usize..]).await.expect("taken");
+    feeding.end().await.expect("taken");
+    assert_eq!(changing.outcome().await, Ok(DONE));
+    assert!(pair.image()[..image.len()] == image);
+    // It is there to be asked for until it is forgotten.
+    assert_eq!(
+        next.client
+            .follow(name)
+            .await
+            .expect("asked")
+            .outcome()
+            .await,
+        Ok(DONE)
+    );
+    next.client.forget(name).await.expect("forgotten");
+    assert_eq!(
+        next.client
+            .follow(name)
+            .await
+            .expect("asked")
+            .outcome()
+            .await,
+        Err(NotAnswered::NoChange)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_is_stopped_and_a_restart_waits_for_it() {
+    let pair = Pair::new(40);
+    let joined = pair.join().await;
+    let start = async || {
+        let target = joined.disk().await.target();
+        let change = Change::Image {
+            number: None,
+            length: None,
+            mark: Vec::new(),
+        };
+        let changing = joined.client.make(Name::new(), &target, &change).await;
+        let mut changing = changing.expect("asked");
+        assert_eq!(changing.next().await, Ok(Said::Wants { from: 0 }));
+        changing
+    };
+    let mut changing = start().await;
+    joined.client.stop(changing.name()).await.expect("asked");
+    assert_eq!(changing.outcome().await, Ok(Outcome::NotDone(Why::Stopped)));
+    let mut changing = start().await;
+    assert_eq!(pair.server.under_way().len(), 1);
+    pair.server.close().await;
+    assert_eq!(changing.outcome().await, Ok(Outcome::NotDone(Why::Stopped)));
+    assert_eq!(
+        joined.make(make(1, 1, None)).await,
+        Outcome::NotDone(Why::Stopped)
+    );
+    pair.server.open();
+    assert_eq!(joined.make(make(1, 1, None)).await, DONE);
+    let none = joined.client.stop(Name::new()).await;
+    assert_eq!(none, Err(NotAnswered::Refused(Why::NoPart)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_keeps_no_journal_changes_nothing() {
+    let pair = Pair::new(20);
+    let sides = sides_as(&disks::contract(), disks::client::SIDE).await;
+    let (client, serving, _session) = sides.expect("both sides");
+    let client = Client::<Memory>::bindings(None)
+        .run(client)
+        .expect("the client");
+    let serving = pair.server.bindings().run(serving).expect("the server");
+    pair.server.attach(ClientJournal::new(serving.kinds()));
+    let asking = Client::new(client.kinds());
+    let disk = asking
+        .list()
+        .await
+        .expect("asked")
+        .whole()
+        .await
+        .expect("listed")
+        .remove(0);
+    let mut changing = asking
+        .make(Name::new(), &disk.target(), &make(1, 1, None))
+        .await
+        .expect("asked");
+    let why = Why::Journal("this computer keeps no journal".to_owned());
+    assert_eq!(changing.outcome().await, Ok(Outcome::NotDone(why)));
+    assert!(pair.image().iter().all(|&byte| byte == 0));
+    let _ = &pair.computer;
+}

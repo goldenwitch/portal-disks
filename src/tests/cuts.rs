@@ -219,7 +219,9 @@ fn prepared(seed: u64, with_note: bool) -> State {
     let step = step(&old, &other, with_note);
     let new = wanted(&old, &step, &other);
     let free = &new[FREE.0 as usize..(FREE.0 + FREE.1) as usize];
-    let left = chance.below(30);
+    // A change to the table alone has few steps, and more of them are cut off so.
+    let (few, many) = if with_note { (30, 60) } else { (11, 22) };
+    let left = chance.below(few);
     let world = World {
         kept: old.clone(),
         since: Vec::new(),
@@ -249,7 +251,7 @@ fn prepared(seed: u64, with_note: bool) -> State {
             return over;
         }
         // Half of them are left alone in the end.
-        let left = cut.world().chance.below(if cuts < 4 { 30 } else { 60 });
+        let left = cut.world().chance.below(if cuts < 6 { few } else { many });
         cut.world().left = left;
         let way = if cut.world().chance.below(2) == 0 {
             Way::Finish
@@ -258,14 +260,14 @@ fn prepared(seed: u64, with_note: bool) -> State {
         };
         went = (|| match state {
             None => begin(),
-            Some(State::Begun { .. }) => tell(&cut, NAME, &Record::NotDone("cut off".to_owned())),
+            Some(State::Begun { .. }) => tell(&cut, NAME, &Record::NotDone("cut off".into())),
             Some(State::Ready { asked, step: kept }) => {
                 assert_eq!((&asked[..], &kept), (ASKED, &step));
                 kept.undisturbed(&cut, NAME)?;
                 kept.write(&cut, NAME, way)?;
                 let over = match way {
                     Way::Finish => Record::Done(Vec::new()),
-                    Way::Reverse => Record::NotDone("reversed".to_owned()),
+                    Way::Reverse => Record::NotDone("reversed".into()),
                 };
                 tell(&cut, NAME, &over)
             }
@@ -322,8 +324,9 @@ fn check_prepared(now: &[u8], old: &[u8], new: &[u8], step: &Step, state: Option
 #[test]
 fn a_change_that_is_prepared_first_is_done_or_as_it_was_wherever_it_is_cut_off() {
     let (mut done, mut not) = (0, 0);
-    for seed in 0..400 {
-        match prepared(seed, seed % 2 == 0) {
+    // Some faults show only where the power fails twice in the same place.
+    for seed in 0..1200 {
+        match prepared(seed, seed % 4 == 0) {
             State::Done { .. } => done += 1,
             _ => not += 1,
         }
@@ -390,11 +393,7 @@ fn erased(seed: u64) -> State {
                 }
                 match Erasing::again(&cut, &cut, NAME, (from, length), far, &clear)? {
                     Some(erasing) => go_on(erasing, safe),
-                    None => tell(
-                        &cut,
-                        NAME,
-                        &Record::NotDone("nothing was erased".to_owned()),
-                    ),
+                    None => tell(&cut, NAME, &Record::NotDone("nothing was erased".into())),
                 }
             }
             Some(other) => panic!("{other:?}"),
@@ -448,4 +447,54 @@ fn a_disk_image_goes_on_until_all_of_it_is_there_wherever_it_is_cut_off() {
     }
     // Few are cut off just as they begin.
     assert!(done > 100 && not > 5, "{done} {not}");
+}
+
+#[test]
+fn what_something_else_wrote_since_is_not_written_over() {
+    let mut chance = Chance(1);
+    let (old, other) = (disk(&mut chance, 4 * MIB), disk(&mut chance, 4 * MIB));
+    let step = step(&old, &other, true);
+    let on = |change: &dyn Fn(&mut Vec<u8>)| {
+        let mut kept = old.clone();
+        change(&mut kept);
+        let world = World {
+            kept,
+            since: Vec::new(),
+            records: Vec::new(),
+            left: 0,
+            chance: Chance(1),
+        };
+        step.undisturbed(&Cut(Arc::new(Mutex::new(world))), NAME)
+    };
+    assert!(on(&|_| {}).is_ok());
+    // The new, and the note, are its own.
+    assert!(on(&|kept| kept.copy_from_slice(&wanted(&old, &step, &other))).is_ok());
+    let note = [&crate::engine::NOTE[..], &NAME.0].concat();
+    let noting = |name: u8| {
+        let mut note = note.clone();
+        note[47] = name;
+        note
+    };
+    let put = |kept: &mut Vec<u8>, name: u8| {
+        kept[START as usize..][..MIB as usize].fill(0);
+        kept[START as usize..][..48].copy_from_slice(&noting(name));
+    };
+    assert!(on(&|kept| put(kept, 9)).is_ok());
+    let at = |went: Result<(), Stopped>| match went {
+        Err(Stopped::Disturbed { at }) => at,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(at(on(&|kept| put(kept, 8))), START);
+    for place in [
+        START + 512,
+        BLOCKS[0].0 + 4096,
+        BLOCKS[1].0,
+        HALVES[0].0,
+        HALVES[1].0 + 512,
+        MARK.0,
+    ] {
+        assert_eq!(at(on(&|kept| kept[place as usize + 9] ^= 1)), place);
+    }
+    // What it doesn't write is no matter.
+    assert!(on(&|kept| kept[FREE.0 as usize] ^= 1).is_ok());
 }

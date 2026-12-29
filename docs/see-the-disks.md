@@ -19,7 +19,8 @@ Portal Disks' conversations are part of it:
    `contracts-build` from the same source as `portal-disks` does.
 2. Its contract includes Portal Disks', as `include disks <client> client`, where `<client>` is the side of its own
    that the person is at. Its build says where that comes from, with `.include("disks", "::portal_disks::disks")`.
-3. It passes `server.bindings()` on the one side, and `Client::bindings()` on the other, with its own bindings. What
+3. It passes `server.bindings()` on the one side, and `Client::bindings(None)` on the other, with its own bindings. In
+   place of `None` it gives a journal, if it [changes disks](change-the-disks.md) and keeps the journal there. What
    running the client's returns has a field to make the `Client` from.
 
 [Portal Contracts says more of

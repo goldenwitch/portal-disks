@@ -7,6 +7,7 @@ that connect computers for their own reasons, such as [Portal Rescue](https://gi
 [`docs`](docs) says how to do each thing that the library can do:
 
 - [See the disks](docs/see-the-disks.md)
+- [Change the disks](docs/change-the-disks.md)
 
 [`design`](design) says what the library is to do, and is ahead of what it can:
 
@@ -18,8 +19,9 @@ that connect computers for their own reasons, such as [Portal Rescue](https://gi
 
 ## Develop it
 
-You need the current stable Rust. On Linux the tests also need `dosfstools`, `e2fsprogs`, `fdisk`, `gdisk` and `ntfs-3g`, to make
-disks with.
+You need the current stable Rust. On Linux the tests also need `dosfstools`, `e2fsprogs`, `fdisk`, `fuse3`, `gdisk`,
+`ntfs-3g` and `util-linux`, and to be allowed to use FUSE. One needs root and a loop device: `cargo test --lib --
+--ignored`.
 
 ```sh
 cargo fmt --all -- --check

@@ -80,7 +80,8 @@ flowchart TB
    taken out.
 3. For each stretch, the journal is first told that it may be written, and then, once the disk has it, that it is
    there. Formatting a part is one stretch.
-4. The journal is told what belongs in the note's place.
+4. The journal is told what belongs in the note's place. It has had the first MiB of a disk image since that came, as
+   it isn't on the disk until the end.
 5. That is written, its first sector last, and read back.
 
 If the server starts again, the journal's record says where to go on, and the change that was cut off at 5 does 5

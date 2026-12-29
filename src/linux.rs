@@ -8,10 +8,15 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::bytes::Bytes;
 use crate::disk::Use;
+use crate::engine::Device;
 use crate::server::{Computer, Known, KnownPart, words};
+use crate::table::Table;
+use crate::tools::run;
 
 /// Linux's `O_EXCL`, which is the same on each kind of processor.
 const EXCLUSIVE: i32 = 0o200;
@@ -25,11 +30,24 @@ const USES: usize = 16;
 
 pub(crate) struct Linux {
     root: PathBuf,
+    /// Whether files that are used as disks are listed too, for a test on the system's own devices.
+    loops: bool,
 }
 
 impl Linux {
     pub(crate) fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            loops: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_loops() -> Self {
+        Self {
+            root: "/".into(),
+            loops: true,
+        }
     }
 
     fn path(&self, path: &str) -> PathBuf {
@@ -61,7 +79,9 @@ impl Linux {
             let start = self.number(&of(&format!("{part}/start"))) * SECTOR;
             KnownPart {
                 name: part.clone(),
+                number: self.number(&of(&format!("{part}/partition"))),
                 start,
+                length: self.number(&of(&format!("{part}/size"))) * SECTOR,
                 uses: self.uses(part, &of(part), users),
             }
         });
@@ -269,7 +289,8 @@ impl Computer for Linux {
         let disks = all.iter().filter(|name| {
             let of = |what: &str| format!("sys/block/{name}/{what}");
             // One with no device is made of others, or of memory or a file. A hidden one is a way to a disk that is listed too.
-            self.path(&of("device")).exists()
+            (self.path(&of("device")).exists()
+                || self.loops && self.path(&of("loop/backing_file")).exists())
                 && self.number(&of("size")) > 0
                 && self.number(&of("hidden")) == 0
         });
@@ -288,13 +309,127 @@ impl Computer for Linux {
     fn open(&self, name: &str) -> io::Result<Box<dyn Bytes>> {
         let file = File::open(self.device(name))?;
         let length = self.number(&format!("sys/block/{name}/size")) * SECTOR;
-        Ok(Box::new(Opened { file, length }))
+        Ok(Box::new(Opened {
+            file,
+            direct: None,
+            length,
+        }))
+    }
+
+    fn to_change(&self, name: &str) -> io::Result<Arc<dyn Device>> {
+        let length = self.number(&format!("sys/block/{name}/size")) * SECTOR;
+        Ok(Arc::new(Opened::to_change(&self.device(name), length)?))
+    }
+
+    fn claim(&self, name: &str, part: Option<u64>) -> io::Result<Box<dyn Send>> {
+        let device = match part {
+            None => self.device(name),
+            Some(start) => match self
+                .known(name, &[])
+                .parts
+                .iter()
+                .find(|part| part.start == start)
+            {
+                Some(part) => self.device(&part.name),
+                // What the system doesn't have, nothing there can have in use.
+                None => return Ok(Box::new(())),
+            },
+        };
+        let claimed = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(EXCLUSIVE)
+            .open(device)?;
+        Ok(Box::new(claimed))
+    }
+
+    fn take_up(&self, name: &str) -> bool {
+        // A computer that is made up has no parts of its own.
+        if self.root != Path::new("/") {
+            return true;
+        }
+        let disk = self.device(name);
+        let known = || self.known(name, &[]);
+        let table = self
+            .open(name)
+            .and_then(|disk| crate::table::read(&*disk, known().sector));
+        let mut wanted: Vec<_> = match table {
+            Ok(Table::Gpt(entries) | Table::Mbr(entries)) => entries
+                .iter()
+                .map(|entry| (entry.number, entry.start, entry.length))
+                .collect(),
+            Ok(_) => Vec::new(),
+            Err(_) => return false,
+        };
+        let has = |part: &KnownPart| (part.number, part.start, part.length);
+        // The kernel is told of each part by itself, which can be done though another is mounted. One that is gone goes first, as
+        // another can be in its place.
+        for part in known()
+            .parts
+            .iter()
+            .filter(|part| !wanted.contains(&has(part)))
+        {
+            let number = part.number.to_string();
+            tell_the_system("partx", &["--delete", "--nr", &number], &disk);
+        }
+        if !wanted.is_empty() {
+            tell_the_system("partx", &["--update"], &disk);
+        }
+        // What it has read of a part before is from before.
+        for part in known().parts {
+            tell_the_system("blockdev", &["--flushbufs"], &self.device(&part.name));
+        }
+        // It has an extended part too, whose length it says is of two sectors at most.
+        let mut now: Vec<_> = known()
+            .parts
+            .iter()
+            .filter(|part| part.length > 1024)
+            .map(has)
+            .collect();
+        now.sort_unstable();
+        wanted.sort_unstable();
+        now == wanted
     }
 }
 
-struct Opened {
+/// A disk that is open. One that is open to be changed can be written to.
+pub(crate) struct Opened {
     file: File,
+    /// The same disk, past the system's memory, which not every filesystem has for a file.
+    direct: Option<File>,
     length: u64,
+}
+
+/// Linux's `O_DIRECT`, which reads from the disk itself.
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+const DIRECT: i32 = 0o200_000;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+const DIRECT: i32 = 0o40_000;
+
+/// What a place in memory has to be a multiple of, to be read into directly.
+const ALIGNED: usize = 4096;
+
+impl Opened {
+    /// Opens the disk or the file at `path`, to change it.
+    pub(crate) fn to_change(path: &Path, length: u64) -> io::Result<Self> {
+        let file = File::options().read(true).write(true).open(path)?;
+        let direct = File::options()
+            .read(true)
+            .custom_flags(DIRECT)
+            .open(path)
+            .ok();
+        Ok(Self {
+            file,
+            direct,
+            length,
+        })
+    }
+}
+
+/// Runs one of util-linux's tools on a device.
+fn tell_the_system(tool: &str, with: &[&str], device: &Path) {
+    // Whether it did what it was told is looked at afterwards.
+    let _ = run(tool, with, device, &AtomicBool::new(false));
 }
 
 impl Bytes for Opened {
@@ -304,5 +439,37 @@ impl Bytes for Opened {
 
     fn read_at(&self, into: &mut [u8], at: u64) -> io::Result<()> {
         self.file.read_exact_at(into, at)
+    }
+}
+
+impl Device for Opened {
+    fn write_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+        self.file.write_all_at(bytes, at)
+    }
+
+    fn keep(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+
+    fn read_back(&self, into: &mut [u8], at: u64) -> io::Result<()> {
+        let Some(direct) = &self.direct else {
+            return self.read_at(into, at);
+        };
+        // The place on the disk, the length and the place in memory each have to be such a multiple.
+        let from = at / ALIGNED as u64 * ALIGNED as u64;
+        let skipped = (at - from) as usize;
+        let length = (skipped + into.len()).next_multiple_of(ALIGNED);
+        let mut room = vec![0; length + ALIGNED];
+        let start = room.as_ptr().align_offset(ALIGNED);
+        let room = &mut room[start..start + length];
+        let mut read = 0;
+        while read < skipped + into.len() {
+            match direct.read_at(&mut room[read..], from + read as u64)? {
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                more => read += more,
+            }
+        }
+        into.copy_from_slice(&room[skipped..skipped + into.len()]);
+        Ok(())
     }
 }

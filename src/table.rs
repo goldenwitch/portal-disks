@@ -79,7 +79,7 @@ fn gpt(disk: &dyn Bytes, sector: u64) -> io::Result<Option<Vec<Entry>>> {
 }
 
 /// The parts in the half of a GPT whose header is in the sector `at`, if it is whole.
-fn half(disk: &dyn Bytes, sector: u64, at: u64) -> io::Result<Option<Vec<Entry>>> {
+pub(crate) fn half(disk: &dyn Bytes, sector: u64, at: u64) -> io::Result<Option<Vec<Entry>>> {
     let mut header = vec![0; 512];
     disk.read_at(&mut header, at * sector)?;
     let length = u32_at(&header, 12) as usize;

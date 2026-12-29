@@ -27,7 +27,7 @@ async fn a_listing_goes_on_after_the_connection_was_lost() {
         .bindings()
         .run(one.expect("a side"))
         .expect("the server");
-    let running = Client::<Portal>::bindings()
+    let running = Client::<Portal>::bindings(None)
         .run(other.expect("a side"))
         .expect("the client");
     let client = Client::new(running.kinds());
