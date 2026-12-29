@@ -14,11 +14,12 @@ pub(crate) type Found = (Holds, Vec<u8>);
 /// What is in `bytes`.
 pub(crate) fn read(bytes: &dyn Bytes) -> io::Result<Found> {
     let length = bytes.length();
-    let mut start = vec![0; length.min(MIB) as usize];
+    // Some have nothing before their mark, which is at the first MiB.
+    let mut start = vec![0; length.min(2 * MIB) as usize];
     bytes.read_at(&mut start, 0)?;
     let empty_start = start.iter().all(|&byte| byte == 0);
-    // Each mark is in the first 128 KiB, so what is shorter reads as zeros.
-    start.resize(start.len().max(128 << 10), 0);
+    // What is shorter reads as zeros.
+    start.resize(2 * MIB as usize, 0);
     // A RAID or an encryption can hold a filesystem whose marks show too, so those are looked for first.
     if let Some(found) = wrapped(&start) {
         return Ok(found);
@@ -27,8 +28,14 @@ pub(crate) fn read(bytes: &dyn Bytes) -> io::Result<Found> {
     if let Ok(Some(found)) = raid {
         return Ok(found);
     }
-    if let Some(found) = filesystem(&start) {
-        return Ok(found);
+    if let Some((mut holds, ident)) = filesystem(&start) {
+        if let Holds::Filesystem { kind, name, .. } = &mut holds
+            && kind == "fat"
+        {
+            // The name is a help to a person, and the rest is good without it.
+            *name = fat_name(bytes, &start).unwrap_or_default();
+        }
+        return Ok((holds, ident));
     }
     raid?;
     let most = length.min(MIB);
@@ -51,12 +58,9 @@ fn raid(record: &[u8], place: u64) -> Option<Found> {
     (u32_at(record, 0) == RAID && here).then(|| (member("raid"), record[16..32].to_vec()))
 }
 
-/// What has the whole of a disk, though it can seem to have parts: they are those of what the RAID has.
+/// What the marks say that has the whole of a disk that has a table, which no disk of less than two MiB has.
 pub(crate) fn whole(disk: &dyn Bytes) -> io::Result<Option<Found>> {
     let mut start = vec![0; 8192];
-    if disk.length() < MIB {
-        return Ok(None);
-    }
     disk.read_at(&mut start, 0)?;
     if let Some(found) = wrapped(&start) {
         return Ok(Some(found));
@@ -80,6 +84,11 @@ fn wrapped(start: &[u8]) -> Option<Found> {
     }
     if start[3..].starts_with(b"-FVE-FS-") {
         return Some((encrypted("bitlocker"), start[160..192].to_vec()));
+    }
+    // BitLocker on a USB stick looks like a FAT filesystem, but for this.
+    if start[424..].starts_with(b"\x3B\xD6\x67\x49\x29\x2E\xD8\x4A\x83\x99\xF6\xA3\x39\xE3\xD0\x01")
+    {
+        return Some((encrypted("bitlocker"), start[67..71].to_vec()));
     }
     let lvm = start[..2048].as_chunks::<512>().0.iter();
     let mut lvm = lvm
@@ -140,16 +149,19 @@ fn filesystem(start: &[u8]) -> Option<Found> {
     if start[3..].starts_with(b"EXFAT   ") {
         return Some((of("exfat", String::new(), None), start[100..104].to_vec()));
     }
-    for (kind, at, label) in [
-        ("FAT32   ", 82, 71),
-        ("FAT16   ", 54, 43),
-        ("FAT12   ", 54, 43),
-    ] {
-        if signed && start[at..].starts_with(kind.as_bytes()) {
-            let label = Some(name(&start[label..label + 11])).filter(|label| label != "NO NAME");
-            let ident = start[at - 15..at - 11].to_vec();
-            return Some((of("fat", label.unwrap_or_default(), None), ident));
+    for (kind, at) in [(b"FAT32   ", 82), (b"FAT16   ", 54), (b"FAT12   ", 54)] {
+        if signed && start[at..].starts_with(kind) {
+            return Some((
+                of("fat", String::new(), None),
+                start[at - 15..at - 11].to_vec(),
+            ));
         }
+    }
+    if start[MIB as usize..].starts_with(&[0x0D, 0xD0, 0x01, 0xC0]) {
+        return Some((
+            of("vmfs", String::new(), None),
+            start[MIB as usize..][..128].to_vec(),
+        ));
     }
     if u16_at(start, 1024 + 56) == 0xEF53 {
         return Some(ext(&start[1024..2048]));
@@ -162,9 +174,10 @@ fn filesystem(start: &[u8]) -> Option<Found> {
     }
     let btrfs = &start[65536..];
     if btrfs[64..].starts_with(b"_BHRfS_M") {
-        let used = u64_at(btrfs, 120);
+        // One that is on several disks says how much is used on all of them.
+        let used = (u64_at(btrfs, 136) == 1).then(|| u64_at(btrfs, 120));
         return Some((
-            of("btrfs", name(&btrfs[299..555]), Some(used)),
+            of("btrfs", name(&btrfs[299..555]), used),
             btrfs[32..48].to_vec(),
         ));
     }
@@ -205,9 +218,12 @@ fn ext(superblock: &[u8]) -> Found {
         } else {
             u64::from(u32_at(superblock, high))
         };
-        high << 32 | u64::from(u32_at(superblock, low))
+        (high << 32) + u64::from(u32_at(superblock, low))
     };
-    let used = wide(4, 336).checked_sub(wide(12, 344));
+    // While it is mounted, or if it wasn't closed properly, the count can be an old one.
+    let used = wide(4, 336)
+        .checked_sub(wide(12, 344))
+        .filter(|_| incompatible & 0x4 == 0);
     // A block is of 64 KiB at most.
     let block = Some(u32_at(superblock, 24)).filter(|&shift| shift <= 6);
     let holds = Holds::Filesystem {
@@ -218,4 +234,35 @@ fn ext(superblock: &[u8]) -> Found {
             .and_then(|(shift, used)| used.checked_mul(1024 << shift)),
     };
     (holds, superblock[104..120].to_vec())
+}
+
+/// The name of a FAT filesystem, which is an entry in its root folder. The one in its first sector can be an old one.
+fn fat_name(bytes: &dyn Bytes, start: &[u8]) -> Option<String> {
+    let number = |at: usize| u64::from(u16_at(start, at));
+    let (sector, cluster) = (number(11), u64::from(start[13]) * number(11));
+    let of_one = match number(22) {
+        0 => u64::from(u32_at(start, 36)),
+        few => few,
+    };
+    let after_tables = (number(14) + u64::from(start[16]) * of_one) * sector;
+    // FAT32 has its root folder in a cluster like any other. The rest of a long one isn't looked at.
+    let (at, length) = match number(17) {
+        0 => (
+            after_tables + u64::from(u32_at(start, 44)).checked_sub(2)? * cluster,
+            cluster,
+        ),
+        entries => (after_tables, entries * 32),
+    };
+    let mut folder = vec![0; length as usize];
+    at.checked_add(length)
+        .filter(|&end| end <= bytes.length())?;
+    bytes.read_at(&mut folder, at).ok()?;
+    let entries = folder
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .take_while(|entry| entry[0] != 0);
+    // One that was deleted starts with 0xE5, and a piece of a long file name is marked as four things at once.
+    let mut names = entries.filter(|entry| entry[0] != 0xE5 && entry[11] & 0x3F & !0x20 == 0x08);
+    names.next().map(|entry| name(&entry[..11]))
 }

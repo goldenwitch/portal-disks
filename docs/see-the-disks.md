@@ -101,17 +101,18 @@ fn called(holds: &Holds) -> String {
   its model and serial, which are often printed on it, and by its size.
 - **Free space** is in whole MiB. The first and the last MiB of a disk aren't counted, since the table is there.
 - **An etag** is the same as long as the disk is divided in the same way, with the same filesystems. Files that
-  change, and what uses the disk, make no difference to it.
+  change, and what uses the disk, make no difference to it. It can't tell one thing that the library doesn't know from
+  another.
 
 What a disk or a part `holds` is told by the marks that each kind of thing has:
 
 | | |
 | --- | --- |
-| `Filesystem` | `ntfs`, `fat`, `exfat`, `ext2`, `ext3`, `ext4`, `xfs`, `btrfs` or `iso9660`. Its name isn't told for NTFS and exFAT. How much is used is told for ext and Btrfs alone. |
+| `Filesystem` | `ntfs`, `fat`, `exfat`, `ext2`, `ext3`, `ext4`, `xfs`, `btrfs`, `iso9660` or `vmfs`. Its name isn't told for NTFS and exFAT. How much is used is told for ext that isn't mounted and was closed properly, and for Btrfs that is on one disk. |
 | `Swap` | Linux's. `asleep` says that a Linux left its memory there, to go on from. |
 | `Encrypted` | `luks` or `bitlocker`. |
-| `Member` | Part of a `raid`, of Linux's own kind, or of an `lvm`. Where that is the whole disk, any parts that it seems to have aren't listed. |
-| `Empty` | The first and the last MiB of it are zeros. What is between isn't looked at. |
+| `Member` | Part of a `raid`, of Linux's own kind, or of an `lvm`. Where the whole disk also has the mark of one, or of an encryption, the disk's `also` says so beside its parts. An old mark can be left from before the disk was divided, so a person has to decide which counts. |
+| `Empty` | The first two MiB of it and the last are zeros. What is between isn't looked at. |
 | `Unknown` | There is something, of no kind that the library knows. |
 | `Unread` | It couldn't be read, and why. The server waits 20 seconds for a disk. |
 
@@ -126,6 +127,7 @@ What has a disk or a part in use is one of these, up to 16 for each:
 | `Swap` | As swap. |
 | `Under` | Another device is built on it, such as an opened encryption. |
 | `Open` | This program has it open. |
+| `Held` | Something that the server can't name, such as a filesystem that is mounted for another container alone. |
 
 A Windows that is asleep isn't told of.
 

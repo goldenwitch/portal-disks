@@ -33,13 +33,22 @@ pub(crate) struct Known {
     pub(crate) removable: bool,
     pub(crate) read_only: bool,
     pub(crate) uses: Vec<Use>,
-    /// The parts that the system has of it, each with its start and what has it in use.
-    pub(crate) parts: Vec<(u64, Vec<Use>)>,
+    /// The parts that the system has of it.
+    pub(crate) parts: Vec<KnownPart>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KnownPart {
+    pub(crate) name: String,
+    pub(crate) start: u64,
+    pub(crate) uses: Vec<Use>,
 }
 
 /// The computer whose disks they are. Its calls can block.
 pub(crate) trait Computer: Send + Sync + 'static {
     fn disks(&self) -> Result<Vec<Known>, String>;
+    /// Whether something has a disk or a part for itself.
+    fn is_held(&self, name: &str) -> bool;
     fn open(&self, name: &str) -> std::io::Result<Box<dyn Bytes>>;
 }
 
@@ -80,58 +89,81 @@ impl Server {
     }
 
     /// Reads the disks, all at once, and gives what is said of each as soon as that is known.
-    fn list(&self) -> mpsc::Receiver<Vec<list::Listing>> {
+    pub(crate) fn list(&self) -> mpsc::Receiver<Vec<list::Listing>> {
         let (tell, told) = mpsc::channel(1);
         let server = self.clone();
         tokio::spawn(async move {
-            let computer = server.computer.clone();
-            let known = tokio::task::spawn_blocking(move || computer.disks()).await;
-            let known = known.unwrap_or_else(|_| Err("the listing failed".to_owned()));
-            let last = match known {
-                Ok(known) => {
-                    let mut reads = tokio::task::JoinSet::new();
-                    for known in known {
-                        reads.spawn(server.clone().read(known));
-                    }
-                    while let Some(disk) = reads.join_next().await {
-                        if let Ok(disk) = disk
-                            && tell.send(said(disk)).await.is_err()
-                        {
-                            return;
-                        }
-                    }
-                    list::Listing::Listed
-                }
-                Err(why) => disks::Unlisted {
-                    reason: cut(&why, 1024),
-                }
-                .into(),
-            };
-            // If no one listens any more, no one is to be told.
-            let _ = tell.send(vec![last]).await;
+            let gone = tell.clone();
+            tokio::select! {
+                () = server.tell(tell) => {}
+                // No one listens any more.
+                () = gone.closed() => {}
+            }
         });
         told
     }
 
+    async fn tell(self, tell: mpsc::Sender<Vec<list::Listing>>) {
+        let computer = self.computer.clone();
+        // No disk has the empty name. So one listing at a time looks which there are, however many are asked for.
+        let turn = self.turn("").lock_owned().await;
+        let known = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            computer.disks()
+        });
+        let known = known
+            .await
+            .unwrap_or_else(|_| Err("the listing failed".to_owned()));
+        let last = match known {
+            Ok(known) => {
+                let mut reads = tokio::task::JoinSet::new();
+                for known in known {
+                    reads.spawn(self.clone().read(known));
+                }
+                while let Some(disk) = reads.join_next().await {
+                    if let Ok(disk) = disk
+                        && tell.send(said(disk)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                list::Listing::Listed
+            }
+            Err(why) => disks::Unlisted {
+                reason: cut(&why, 1024),
+            }
+            .into(),
+        };
+        // If no one listens any more, no one is to be told.
+        let _ = tell.send(vec![last]).await;
+    }
+
+    fn turn(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.entry(name.to_owned()).or_default().clone()
+    }
+
     async fn read(self, known: Known) -> Disk {
         let (computer, asked) = (self.computer.clone(), known.clone());
-        let turn = {
-            let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
-            turns.entry(known.name.clone()).or_default().clone()
-        };
+        let turn = self.turn(&known.name);
         let read = async {
             let turn = turn.lock_owned().await;
             let read = tokio::task::spawn_blocking(move || {
                 let _turn = turn;
-                look(&*computer, &asked)
+                look(&*computer, asked)
             });
             read.await
                 .unwrap_or_else(|_| Err("reading it failed".to_owned()))
         };
         let read = tokio::time::timeout(PATIENCE, read).await;
         let read = read.unwrap_or_else(|_| Err("it doesn't answer".to_owned()));
-        let (has, marks) = read.unwrap_or_else(|why| (Has::Whole(Holds::Unread(why)), Vec::new()));
-        disk(known, has, &marks)
+        let looked = read.unwrap_or_else(|why| Looked {
+            known,
+            has: Has::Whole(Holds::Unread(why)),
+            also: None,
+            marks: Vec::new(),
+        });
+        disk(looked)
     }
 }
 
@@ -142,56 +174,121 @@ impl Default for Server {
     }
 }
 
-/// What a disk has on it, and the identifiers of that.
-type Looked = (Has, Vec<u8>);
+struct Looked {
+    known: Known,
+    has: Has,
+    also: Option<Holds>,
+    /// The identifiers of what is on it.
+    marks: Vec<u8>,
+}
 
-fn look(computer: &dyn Computer, known: &Known) -> Result<Looked, String> {
+/// Adds what the system doesn't name, but has a part or the disk. A disk whose part is in use is never free itself, which says no more.
+fn hold(computer: &dyn Computer, known: &mut Known) {
+    for part in &mut known.parts {
+        if part.uses.is_empty() && computer.is_held(&part.name) {
+            part.uses.push(Use::Held);
+        }
+    }
+    let used = known.parts.iter().any(|part| !part.uses.is_empty());
+    if !used && known.uses.is_empty() && computer.is_held(&known.name) {
+        known.uses.push(Use::Held);
+    }
+}
+
+fn look(computer: &dyn Computer, mut known: Known) -> Result<Looked, String> {
+    hold(computer, &mut known);
     let why = |error: std::io::Error| words(&error);
     let disk = computer.open(&known.name).map_err(why)?;
     let disk = &*disk;
-    if let Some((found, marks)) = holds::whole(disk).map_err(why)? {
-        return Ok((Has::Whole(found), marks));
-    }
     let (kind, entries) = match table::read(disk, known.sector).map_err(why)? {
         table::Table::Gpt(entries) => (Table::Gpt, entries),
         table::Table::Mbr(entries) => (Table::Mbr, entries),
-        table::Table::Missized(sector) => return Ok((Has::Missized(sector), Vec::new())),
+        table::Table::Missized(sector, entries) => return Ok(missized(known, sector, &entries)),
         table::Table::None => {
             let (found, marks) = holds::read(disk).map_err(why)?;
-            return Ok((Has::Whole(found), marks));
+            let has = Has::Whole(found);
+            return Ok(Looked {
+                known,
+                has,
+                also: None,
+                marks,
+            });
         }
     };
-    let mut marks = Vec::new();
+    // An MBR doesn't say how large its sectors are. What the parts have can tell.
+    if kind == Table::Mbr && !makes_sense(disk, &entries) {
+        for other in table::SECTORS {
+            if other != known.sector
+                && let Ok(table::Table::Mbr(others)) = table::read(disk, other)
+                && makes_sense(disk, &others)
+            {
+                return Ok(missized(known, other, &others));
+            }
+        }
+    }
+    let (also, marks) = holds::whole(disk).map_err(why)?.unzip();
+    let mut marks = marks.unwrap_or_default();
     let free = table::free(&entries, disk.length());
     let mut spaces: Vec<_> = free
         .into_iter()
         .map(|(start, length)| (start, Space::Free { start, length }))
         .collect();
     for entry in entries {
-        // A table can say more than the disk has.
-        let there = entry.length.min(disk.length() - entry.start);
-        let part = Within {
-            disk,
-            start: entry.start,
-            length: there,
-        };
-        let (found, ident) =
-            holds::read(&part).unwrap_or_else(|error| (Holds::Unread(words(&error)), Vec::new()));
+        let (found, ident) = holds::read(&part_of(disk, &entry))
+            .unwrap_or_else(|error| (Holds::Unread(words(&error)), Vec::new()));
         marks.extend([entry.marks, ident].concat());
-        let uses = known.parts.iter().find(|(start, _)| *start == entry.start);
+        let uses = known.parts.iter().find(|part| part.start == entry.start);
         let part = Part {
             number: entry.number,
             name: entry.name,
             start: entry.start,
             length: entry.length,
             holds: found,
-            uses: uses.map(|(_, uses)| uses.clone()).unwrap_or_default(),
+            uses: uses.map(|part| part.uses.clone()).unwrap_or_default(),
         };
         spaces.push((entry.start, Space::Part(part)));
     }
     spaces.sort_by_key(|(start, _)| *start);
     let spaces = spaces.into_iter().map(|(_, space)| space).collect();
-    Ok((Has::Parts(kind, spaces), marks))
+    let has = Has::Parts(kind, spaces);
+    Ok(Looked {
+        known,
+        has,
+        also,
+        marks,
+    })
+}
+
+fn part_of<'a>(disk: &'a dyn Bytes, entry: &table::Entry) -> Within<'a> {
+    // A table can say more than the disk has.
+    let length = entry.length.min(disk.length() - entry.start);
+    Within {
+        disk,
+        start: entry.start,
+        length,
+    }
+}
+
+/// Whether anything is known on one of these parts, if there are any.
+fn makes_sense(disk: &dyn Bytes, entries: &[table::Entry]) -> bool {
+    let known = |entry| match holds::read(&part_of(disk, entry)) {
+        Ok((holds, _)) => !matches!(holds, Holds::Empty | Holds::Unknown),
+        Err(_) => false,
+    };
+    entries.iter().any(known)
+}
+
+fn missized(known: Known, sector: u64, entries: &[table::Entry]) -> Looked {
+    let marks = entries.iter().flat_map(|entry| {
+        let place = [entry.number, entry.start, entry.length].map(u64::to_le_bytes);
+        [place.as_flattened(), &entry.marks].concat()
+    });
+    Looked {
+        marks: marks.collect(),
+        known,
+        has: Has::Missized(sector),
+        also: None,
+    }
 }
 
 /// Why the system would not do something, without its number for it.
@@ -200,7 +297,13 @@ pub(crate) fn words(error: &std::io::Error) -> String {
     said.split(" (os error").next().unwrap_or(&said).to_owned()
 }
 
-fn disk(known: Known, has: Has, marks: &[u8]) -> Disk {
+fn disk(looked: Looked) -> Disk {
+    let Looked {
+        known,
+        has,
+        also,
+        marks,
+    } = looked;
     let mut uses = known.uses;
     // The system can have parts that aren't in the table, or not any more. What uses those uses the disk.
     let listed = |start: u64| match &has {
@@ -209,8 +312,8 @@ fn disk(known: Known, has: Has, marks: &[u8]) -> Disk {
             .any(|space| matches!(space, Space::Part(part) if part.start == start)),
         _ => false,
     };
-    let others = known.parts.into_iter().filter(|(start, _)| !listed(*start));
-    uses.extend(others.flat_map(|(_, uses)| uses));
+    let others = known.parts.into_iter().filter(|part| !listed(part.start));
+    uses.extend(others.flat_map(|part| part.uses));
     let mut disk = Disk {
         name: known.name,
         model: known.model,
@@ -221,10 +324,11 @@ fn disk(known: Known, has: Has, marks: &[u8]) -> Disk {
         removable: known.removable,
         read_only: known.read_only,
         has,
+        also,
         uses,
         etag: Etag([0; 32]),
     };
-    disk.etag = etag(&disk, marks);
+    disk.etag = etag(&disk, &marks);
     disk
 }
 
@@ -251,7 +355,7 @@ fn etag(disk: &Disk, marks: &[u8]) -> Etag {
                 )),
                 Space::Free { .. } => None,
             });
-            format!("{table:?} {:?}", each.collect::<Vec<_>>())
+            format!("{table:?} {:?} {:?}", disk.also, each.collect::<Vec<_>>())
         }
     };
     let which = format!(
@@ -303,6 +407,7 @@ fn said(disk: Disk) -> Vec<list::Listing> {
                 Table::Gpt => list::Listing::Gpt,
                 Table::Mbr => list::Listing::Mbr,
             });
+            said.extend(disk.also.map(holding));
             spaces
         }
     };
@@ -366,6 +471,7 @@ fn using(by: Use) -> list::Listing {
             device: cut(&device, 256),
         }
         .into(),
+        Use::Held => list::Listing::Held,
         Use::Open(program) => disks::Open {
             program: cut(&program, 256),
         }

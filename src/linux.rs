@@ -6,12 +6,15 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::bytes::Bytes;
 use crate::disk::Use;
-use crate::server::{Computer, Known, words};
+use crate::server::{Computer, Known, KnownPart, words};
+
+/// Linux's `O_EXCL`, which is the same on each kind of processor.
+const EXCLUSIVE: i32 = 0o200;
 
 /// What a sector counts in `/sys/block`, whatever the disk's own are.
 const SECTOR: u64 = 512;
@@ -33,6 +36,11 @@ impl Linux {
         self.root.join(path)
     }
 
+    /// Where a device is. The kernel has a slash in a name as an exclamation mark.
+    fn device(&self, name: &str) -> PathBuf {
+        self.path("dev").join(name.replace('!', "/"))
+    }
+
     /// The text in a file, without the spaces around it; empty if it can't be read, as where a disk has none.
     fn read(&self, path: &str) -> String {
         let text = fs::read(self.path(path)).unwrap_or_default();
@@ -51,7 +59,11 @@ impl Linux {
             .filter(|part| self.path(&of(part)).join("partition").exists());
         let parts = parts.map(|part| {
             let start = self.number(&of(&format!("{part}/start"))) * SECTOR;
-            (start, self.uses(part, &of(part), users))
+            KnownPart {
+                name: part.clone(),
+                start,
+                uses: self.uses(part, &of(part), users),
+            }
         });
         Known {
             name: name.to_owned(),
@@ -138,7 +150,7 @@ impl Linux {
     /// Everything that has a device in use.
     fn users(&self) -> Vec<User> {
         let mut users = Vec::new();
-        let mut add = |device: &str, by| {
+        let add = |users: &mut Vec<User>, device: &str, by| {
             let user = User {
                 device: unescaped(device),
                 by,
@@ -162,16 +174,35 @@ impl Linux {
                 .nth(1)
                 .filter(|_| numbers.starts_with("0:"))
             {
-                add(source, by);
+                add(&mut users, source, by);
             } else {
-                add(numbers, by);
+                add(&mut users, numbers, by);
             }
         }
         for line in self.read("proc/swaps").lines().skip(1) {
             add(
+                &mut users,
                 line.split([' ', '\t']).next().unwrap_or_default(),
                 Use::Swap,
             );
+        }
+        // One filesystem of Btrfs can be on several devices, of which one is said to be mounted.
+        for one in names(&self.path("sys/fs/btrfs")).unwrap_or_default() {
+            let devices = names(&self.path(&format!("sys/fs/btrfs/{one}/devices")));
+            let devices: Vec<_> = devices
+                .unwrap_or_default()
+                .iter()
+                .map(|name| format!("/dev/{name}"))
+                .collect();
+            let mounts = users
+                .iter()
+                .filter(|user: &&User| devices.contains(&user.device));
+            let mounts: Vec<_> = mounts.map(|user| user.by.clone()).collect();
+            for device in &devices {
+                for by in &mounts {
+                    add(&mut users, device, by.clone());
+                }
+            }
         }
         let own = std::process::id().to_string();
         for process in names(&self.path("proc")).unwrap_or_default() {
@@ -184,7 +215,11 @@ impl Linux {
                 if let Some(to) = to.ok().and_then(|to| to.to_str().map(str::to_owned))
                     && to.starts_with("/dev/")
                 {
-                    add(&to, Use::Open(self.read(&format!("proc/{process}/comm"))));
+                    add(
+                        &mut users,
+                        &to,
+                        Use::Open(self.read(&format!("proc/{process}/comm"))),
+                    );
                 }
             }
         }
@@ -241,9 +276,17 @@ impl Computer for Linux {
         Ok(disks.map(|name| self.known(name, &users)).collect())
     }
 
+    fn is_held(&self, name: &str) -> bool {
+        // The kernel lets no one else have a device for themselves while a filesystem or another device has it. This gives it back at once.
+        let alone = File::options()
+            .read(true)
+            .custom_flags(EXCLUSIVE)
+            .open(self.device(name));
+        alone.is_err_and(|error| error.kind() == io::ErrorKind::ResourceBusy)
+    }
+
     fn open(&self, name: &str) -> io::Result<Box<dyn Bytes>> {
-        // The kernel has a slash in a name as an exclamation mark.
-        let file = File::open(self.path("dev").join(name.replace('!', "/")))?;
+        let file = File::open(self.device(name))?;
         let length = self.number(&format!("sys/block/{name}/size")) * SECTOR;
         Ok(Box::new(Opened { file, length }))
     }

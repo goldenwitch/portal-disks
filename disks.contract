@@ -10,7 +10,8 @@
 # such as usb. Sector is the size of its sectors. Etag is the server's mark for the disk as it is listed here.
 #
 # A disk that is divided has a Gpt or an Mbr, which are the two kinds of table, and then its Parts and the Frees between them, in the order that
-# they have on the disk. Missized says that its table is for sectors of this other size. One that isn't divided has one of
+# they have on the disk. A message on what is on the disk itself can come between its table and them: the disk has the mark of that too, which
+# can be an old one. Missized says that its table is for sectors of this other size. One that isn't divided has one of
 # the messages below.
 #
 # What is on a disk or a part comes after its Disk or its Part. Filesystem has its kind, such as ntfs, its name, and how much of
@@ -19,7 +20,7 @@
 # something is and the server doesn't know what, and Unread that it couldn't be read.
 #
 # What has it in use comes after that: Mounted says where, Swapping that it is used as swap, Under names a device that is
-# built on it, and Open a program that has it open.
+# built on it, Open a program that has it open, and Held says that something has it that the server can't name.
 kind list = client:List listing
 listing = server:Disk(name text 256, model text 256, serial text 256, attached text 64, length u64, sector u64,
                       removable bool, read_only bool, etag exact 32) listing
@@ -31,7 +32,7 @@ listing = server:Disk(name text 256, model text 256, serial text 256, attached t
         / server:Encrypted(kind text 32) listing / server:Member(kind text 32) listing
         / server:Empty listing / server:Unknown listing / server:Unread(reason text 1024) listing
         / server:Mounted(at text 4096) listing / server:Swapping listing
-        / server:Under(device text 256) listing / server:Open(program text 256) listing
+        / server:Under(device text 256) listing / server:Open(program text 256) listing / server:Held listing
         / server:Read listing
         / server:Listed / server:Unlisted(reason text 1024)
 limit list 4

@@ -8,6 +8,9 @@ use crate::bytes::{Bytes, u32_at, u64_at};
 /// Parts begin and end at a multiple of this, so what is smaller is no free space.
 const MIB: u64 = 1 << 20;
 
+/// The sizes that sectors have.
+pub(crate) const SECTORS: [u64; 2] = [512, 4096];
+
 /// The most bytes of a table's entries, which is 1,024 parts. It is mostly 128.
 const ENTRIES: u64 = 128 << 10;
 
@@ -19,8 +22,8 @@ const LOGICAL: u64 = 128;
 pub(crate) enum Table {
     Gpt(Vec<Entry>),
     Mbr(Vec<Entry>),
-    /// A GPT for sectors of this other size.
-    Missized(u64),
+    /// A GPT for sectors of this other size, with these parts.
+    Missized(u64, Vec<Entry>),
     None,
 }
 
@@ -51,9 +54,11 @@ pub(crate) fn read(disk: &dyn Bytes, sector: u64) -> io::Result<Table> {
         if let Some(entries) = gpt(disk, sector)? {
             return Ok(Table::Gpt(entries));
         }
-        for other in [512, 4096] {
-            if other != sector && gpt(disk, other)?.is_some() {
-                return Ok(Table::Missized(other));
+        for other in SECTORS {
+            if other != sector
+                && let Some(entries) = gpt(disk, other)?
+            {
+                return Ok(Table::Missized(other, entries));
             }
         }
         return Ok(Table::None);
@@ -151,18 +156,21 @@ fn mbr(disk: &dyn Bytes, first: &[u8; 512], sector: u64) -> io::Result<Table> {
         marks: [&first[440..444], &entry[4..5]].concat(),
     };
     let mut parts = Vec::new();
-    for (entry, number) in first_four.iter().zip(1..) {
+    let mut number = 5;
+    for (entry, own) in first_four.iter().zip(1..) {
         if empty(entry) {
             continue;
         }
         if !extended(entry) {
-            parts.push(part(number, entry, 0));
+            parts.push(part(own, entry, 0));
             continue;
         }
-        // Each sector in the chain has one part, from there, and where the next is, from the extended part's start.
+        // Each sector in the chain has a part, from there, and where the next is, from the extended part's start. They
+        // can be in any of its four entries. Linux takes the last two only if they are in the extended part.
         let outer = u64::from(u32_at(entry, 8));
+        let end = outer + u64::from(u32_at(entry, 12));
         let mut at = outer;
-        for number in 5..5 + LOGICAL {
+        for _ in 0..LOGICAL {
             let mut link = [0; 512];
             if (at + 1) * sector > disk.length() {
                 break;
@@ -171,21 +179,27 @@ fn mbr(disk: &dyn Bytes, first: &[u8; 512], sector: u64) -> io::Result<Table> {
             if link[510..] != [0x55, 0xAA] {
                 break;
             }
-            let [one, next, ..] = entries(&link);
-            if !empty(&one) {
-                parts.push(part(number, &one, at));
+            let link = entries(&link);
+            for (one, slot) in link.iter().zip(0..) {
+                let start = at + u64::from(u32_at(one, 8));
+                let outside = start + u64::from(u32_at(one, 12)) > end;
+                if !empty(one) && !extended(one) && !(slot > 1 && outside) {
+                    parts.push(part(number, one, at));
+                    number += 1;
+                }
             }
-            if !extended(&next) {
+            let Some(next) = link.iter().find(|entry| extended(entry)) else {
                 break;
-            }
-            at = outer + u64::from(u32_at(&next, 8));
+            };
+            at = outer + u64::from(u32_at(next, 8));
         }
     }
     Ok(Table::Mbr(within(disk, parts)))
 }
 
+/// As Linux has it, which lists a part of kind 0 if it has a length, as on a disk image to install from.
 fn empty(entry: &[u8; 16]) -> bool {
-    entry[4] == 0 || u32_at(entry, 12) == 0
+    u32_at(entry, 12) == 0
 }
 
 fn extended(entry: &[u8; 16]) -> bool {

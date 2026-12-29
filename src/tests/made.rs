@@ -496,3 +496,153 @@ async fn no_more_than_sixteen_users_are_told_of() {
     computer.put("proc/self/mountinfo", mounts.collect::<String>());
     assert_eq!(computer.only().await.uses.len(), 16);
 }
+
+/// An entry of an MBR, or of a link in an extended part.
+fn slot(kind: u8, start: u32, length: u32) -> [u8; 16] {
+    let mut entry = [0; 16];
+    entry[4] = kind;
+    entry[8..12].copy_from_slice(&start.to_le_bytes());
+    entry[12..].copy_from_slice(&length.to_le_bytes());
+    entry
+}
+
+fn sector(slots: [[u8; 16]; 4]) -> Vec<u8> {
+    [&[0; 446][..], slots.as_flattened(), &[0x55, 0xAA]].concat()
+}
+
+const NONE: [u8; 16] = [0; 16];
+
+fn numbered(disk: &Disk) -> Vec<(u64, u64, u64)> {
+    let parts = parts(disk).1.into_iter();
+    parts
+        .map(|part| (part.number, part.start / 512, part.length / 512))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_mbr_is_read_as_linux_reads_it() {
+    let computer = Computer::new();
+    let disk = computer.disk("sda", 100, "x");
+    // A part of kind 0, as on a disk image to install from, and an extended one.
+    write(
+        &disk,
+        0,
+        &sector([
+            slot(0, 2048, 20480),
+            slot(0xEF, 22528, 2048),
+            slot(0x0F, 40960, 81920),
+            NONE,
+        ]),
+    );
+    // The first link has no part, and the next has its two the other way round.
+    write(
+        &disk,
+        40960 * 512,
+        &sector([NONE, slot(5, 2048, 4096), NONE, NONE]),
+    );
+    let turned = [
+        slot(0x85, 10240, 8192),
+        slot(0x83, 2048, 2048),
+        slot(0x83, 6144, 1024),
+        slot(0x83, 6144, 81920),
+    ];
+    write(&disk, 43008 * 512, &sector(turned));
+    write(
+        &disk,
+        51200 * 512,
+        &sector([slot(0x83, 2048, 2048), NONE, NONE, NONE]),
+    );
+    let listed = computer.only().await;
+    let expected = [
+        (1, 2048, 20480),
+        (2, 22528, 2048),
+        (5, 45056, 2048),
+        (6, 49152, 1024),
+        (7, 53248, 2048),
+    ];
+    assert_eq!(numbered(&listed), expected);
+}
+
+#[tokio::test]
+async fn an_mbr_for_sectors_of_another_size_is_told_by_what_is_on_its_parts() {
+    let computer = Computer::new();
+    let disk = computer.disk("sda", 100, "x");
+    write(&disk, 0, &sector([slot(0x83, 256, 5120), NONE, NONE, NONE]));
+    // With nothing known on its parts, there is nothing to tell by.
+    assert_eq!(numbered(&computer.only().await), [(1, 256, 5120)]);
+    fill(&disk, MIB, 20, "mke2fs", &["-q", "-t", "ext4"]);
+    let photos = computer.only().await;
+    assert_eq!(photos.has, Has::Missized(4096));
+    // Divided in another way, it is another disk.
+    write(&disk, 0, &sector([slot(0x83, 256, 5121), NONE, NONE, NONE]));
+    let other = computer.only().await;
+    assert_eq!(other.has, Has::Missized(4096));
+    assert_ne!(other.etag, photos.etag);
+    computer.put("sys/block/sda/queue/logical_block_size", "4096");
+    assert_eq!(parts(&computer.only().await).1[0].start, MIB);
+}
+
+#[tokio::test]
+async fn a_mark_that_the_whole_disk_has_hides_no_parts() {
+    let computer = Computer::new();
+    let disk = computer.disk("sda", 100, "x");
+    write(&disk, 512, b"LABELONE");
+    write(&disk, 512 + 24, b"LVM2 001");
+    let member = Holds::Member("lvm".to_owned());
+    let whole = computer.only().await;
+    assert_eq!(
+        (&whole.has, &whole.also),
+        (&Has::Whole(member.clone()), &None)
+    );
+    run(
+        "sfdisk",
+        &["-q", "--wipe", "never", text(&disk)],
+        "label: dos\nstart=2048, size=20480\n",
+    );
+    let divided = computer.only().await;
+    assert_eq!(numbered(&divided), [(1, 2048, 20480)]);
+    assert_eq!(divided.also, Some(member));
+    write(&disk, 512, &[0; 512]);
+    let unmarked = computer.only().await;
+    assert_eq!(unmarked.also, None);
+    assert_ne!(unmarked.etag, divided.etag);
+}
+
+#[tokio::test]
+async fn each_disk_of_a_mounted_btrfs_is_in_use() {
+    let computer = Computer::new();
+    for (name, numbers) in [("sda", "8:0"), ("sdb", "8:16"), ("sdc", "8:32")] {
+        computer.disk(name, 2, name);
+        computer.put(&format!("sys/block/{name}/dev"), numbers);
+    }
+    computer.put("sys/fs/btrfs/features/x", "");
+    computer.put("sys/fs/btrfs/0a1b/devices/sda", "");
+    computer.put("sys/fs/btrfs/0a1b/devices/sdb", "");
+    computer.put(
+        "proc/self/mountinfo",
+        "25 1 0:44 / /pool rw - btrfs /dev/sda rw\n26 1 0:44 /a /a rw - btrfs /dev/sda rw\n",
+    );
+    let disks = computer.list().await.expect("listed");
+    let uses = [
+        Use::Mounted("/pool".to_owned()),
+        Use::Mounted("/a".to_owned()),
+    ];
+    assert_eq!(
+        (&disks[0].uses[..], &disks[1].uses[..], &disks[2].uses[..]),
+        (&uses[..], &uses[..], &[][..])
+    );
+}
+
+#[tokio::test]
+async fn a_part_that_goes_on_past_the_end_is_looked_at_as_far_as_the_disk_goes() {
+    let computer = Computer::new();
+    let disk = computer.disk("sda", 10, "x");
+    write(
+        &disk,
+        0,
+        &sector([slot(0x83, 16384, 40960), NONE, NONE, NONE]),
+    );
+    let disk = computer.only().await;
+    let part = parts(&disk).1[0];
+    assert_eq!((part.length, &part.holds), (20 * MIB, &Holds::Empty));
+}

@@ -15,10 +15,10 @@ pub type ClientBindings = disks::client::Bindings<()>;
 /// What running the client's bindings gives [`Client::new`].
 pub type ClientKinds<S> = disks::client::Kinds<S, ()>;
 
-/// The most messages about one disk, and the most disks. No server of this library's comes near them, and one that sends without end
-/// is stopped at them.
-const ABOUT_ONE: usize = 20_000;
-const DISKS: usize = 1_000;
+/// The most messages of a listing, and the most bytes of text in them. No server of this library's comes near them, and one that sends
+/// without end is stopped at them.
+pub(crate) const MESSAGES: usize = 20_000;
+pub(crate) const TEXT: usize = 16 << 20;
 
 /// Sees the other computer's disks, in one session.
 pub struct Client<S: Session>(ClientKinds<S>);
@@ -61,8 +61,8 @@ impl<S: Session> Client<S> {
             id: said.id(),
             said,
             disk: None,
-            about: 0,
-            disks: 0,
+            messages: 0,
+            text: 0,
             ended: None,
         })
     }
@@ -75,9 +75,9 @@ pub struct Listing<S: Session> {
     said: Awaited<list::Received>,
     /// The disk that is coming.
     disk: Option<Coming>,
-    /// How many messages came of it, and how many disks came.
-    about: usize,
-    disks: usize,
+    /// How many messages came, and how many bytes of text in them.
+    messages: usize,
+    text: usize,
     /// How it ended, once it has.
     ended: Option<Result<(), NotListed>>,
 }
@@ -87,6 +87,8 @@ struct Coming {
     disk: Disk,
     /// Whether it was said what the disk, or the last part, has.
     told: bool,
+    /// Whether something else was said of the disk since its table.
+    since: bool,
 }
 
 impl<S: Session> Listing<S> {
@@ -101,7 +103,13 @@ impl<S: Session> Listing<S> {
             if let Some(ended) = &self.ended {
                 return ended.clone().map(|()| None);
             }
-            match self.take().await {
+            self.messages += 1;
+            let taken = if self.messages > MESSAGES {
+                Err(NotListed::Fault)
+            } else {
+                self.take().await
+            };
+            match taken {
                 Ok(Some(disk)) => return Ok(Some(disk)),
                 Ok(None) => {}
                 Err(why) => {
@@ -135,8 +143,8 @@ impl<S: Session> Listing<S> {
             Next::End(End::Lost) => return Err(NotListed::Lost),
             Next::End(_) => return Err(NotListed::Fault),
         };
-        self.about += 1;
-        if self.about > ABOUT_ONE {
+        self.text += text(&said);
+        if self.text > TEXT {
             return Err(NotListed::Fault);
         }
         let said = match said {
@@ -145,8 +153,7 @@ impl<S: Session> Listing<S> {
                 self.ended = Some(Ok(()));
                 return Ok(None);
             }
-            Said::Disk(it) if self.disk.is_none() && self.disks < DISKS => {
-                (self.about, self.disks) = (0, self.disks + 1);
+            Said::Disk(it) if self.disk.is_none() => {
                 let disk = Disk {
                     name: shown(&it.name),
                     model: shown(&it.model),
@@ -157,10 +164,15 @@ impl<S: Session> Listing<S> {
                     removable: it.removable,
                     read_only: it.read_only,
                     has: Has::Whole(Holds::Unknown),
+                    also: None,
                     uses: Vec::new(),
                     etag: Etag(it.etag),
                 };
-                self.disk = Some(Coming { disk, told: false });
+                self.disk = Some(Coming {
+                    disk,
+                    told: false,
+                    since: false,
+                });
                 return Ok(None);
             }
             Said::Read => {
@@ -215,6 +227,7 @@ impl Coming {
             Said::Mounted(it) => return self.used(Use::Mounted(shown(&it.at))),
             Said::Swapping => return self.used(Use::Swap),
             Said::Under(it) => return self.used(Use::Under(shown(&it.device))),
+            Said::Held => return self.used(Use::Held),
             Said::Open(it) => return self.used(Use::Open(shown(&it.program))),
             Said::Filesystem(it) => Holds::Filesystem {
                 kind: shown(&it.kind),
@@ -230,7 +243,12 @@ impl Coming {
             Said::Disk(_) | Said::Read | Said::Listed | Said::Unlisted(_) => return None,
         };
         if self.told {
-            return None;
+            // Between the table and the parts, it is of the disk itself.
+            if self.since || !matches!(self.disk.has, Has::Parts(..)) {
+                return None;
+            }
+            (self.disk.also, self.since) = (Some(holds), true);
+            return Some(());
         }
         match self.last() {
             None => self.disk.has = Has::Whole(holds),
@@ -250,7 +268,10 @@ impl Coming {
 
     fn space(&mut self, space: Space) -> Option<()> {
         match &mut self.disk.has {
-            Has::Parts(_, spaces) if self.told => spaces.push(space),
+            Has::Parts(_, spaces) if self.told => {
+                self.since = true;
+                spaces.push(space);
+            }
             _ => return None,
         }
         Some(())
@@ -260,6 +281,7 @@ impl Coming {
         if !self.told {
             return None;
         }
+        self.since = true;
         match self.last() {
             Some(part) => part.uses.push(by),
             None => self.disk.uses.push(by),
@@ -276,6 +298,26 @@ impl Coming {
             Space::Part(part) => Some(part),
             Space::Free { .. } => None,
         })
+    }
+}
+
+/// How many bytes of text a message has.
+pub(crate) fn text(said: &list::Received) -> usize {
+    use list::Received as Said;
+    match said {
+        Said::Disk(it) => [&it.name, &it.model, &it.serial, &it.attached]
+            .map(String::len)
+            .iter()
+            .sum(),
+        Said::Part(it) => it.name.len(),
+        Said::Filesystem(it) => it.kind.len() + it.name.len(),
+        Said::Encrypted(it) => it.kind.len(),
+        Said::Member(it) => it.kind.len(),
+        Said::Unread(it) => it.reason.len(),
+        Said::Mounted(it) => it.at.len(),
+        Said::Under(it) => it.device.len(),
+        Said::Open(it) => it.program.len(),
+        _ => 0,
     }
 }
 

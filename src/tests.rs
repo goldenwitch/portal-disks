@@ -17,8 +17,9 @@ mod marks;
 mod over_a_portal;
 
 use crate::bytes::Bytes;
+use crate::client::{MESSAGES, TEXT};
 use crate::disks::{self, list};
-use crate::server::{Computer, Known};
+use crate::server::{Computer, Known, KnownPart};
 use crate::{Client, Disk, Has, Holds, NotListed, Server, ServerBindings, Space, Use};
 
 const MIB: u64 = 1 << 20;
@@ -58,12 +59,18 @@ struct Made {
     disks: Result<Vec<(Known, Option<Held>)>, String>,
     opened: Arc<AtomicUsize>,
     answer: Mutex<Receiver<()>>,
+    /// What something has for itself.
+    held: Vec<&'static str>,
 }
 
 impl Computer for Made {
     fn disks(&self) -> Result<Vec<Known>, String> {
         let disks = self.disks.as_ref().map_err(Clone::clone)?;
         Ok(disks.iter().map(|(known, _)| known.clone()).collect())
+    }
+
+    fn is_held(&self, name: &str) -> bool {
+        self.held.contains(&name)
     }
 
     fn open(&self, name: &str) -> io::Result<Box<dyn Bytes>> {
@@ -96,6 +103,7 @@ fn serving(disks: Vec<(Known, Option<Held>)>) -> (Server, Arc<AtomicUsize>, Send
         disks: Ok(disks),
         opened: opened.clone(),
         answer: Mutex::new(answer),
+        held: Vec::new(),
     };
     (Server::of(made), opened, let_answer)
 }
@@ -207,6 +215,7 @@ async fn a_computer_that_can_not_tell_its_disks_says_why() {
         disks: Err("é".repeat(1024)),
         opened: Arc::default(),
         answer: Mutex::new(channel().1),
+        held: Vec::new(),
     };
     let why = listed(&Server::of(made)).await;
     // As much as there is room for.
@@ -252,6 +261,10 @@ async fn what_changes_how_text_is_shown_is_taken_out() {
     let says = vec![
         a_disk("\t"),
         Says::Mbr,
+        disks::Member {
+            kind: "a\0b".to_owned(),
+        }
+        .into(),
         disks::Mounted {
             at: "/a\u{7}".to_owned(),
         }
@@ -306,7 +319,8 @@ async fn what_changes_how_text_is_shown_is_taken_out() {
         ("\u{fffd}", "a\u{fffd}model", "1\u{fffd}2")
     );
     assert!(a.removable && !a.read_only);
-    // What uses the disk is said before its parts.
+    // What is on the disk itself, and what uses it, is said before its parts.
+    assert_eq!(a.also, Some(Holds::Member("a\u{fffd}b".to_owned())));
     assert_eq!(a.uses, [Use::Mounted("/a\u{fffd}".to_owned())]);
     let Has::Parts(crate::Table::Mbr, spaces) = &a.has else {
         panic!("{a:?}")
@@ -354,17 +368,51 @@ async fn a_server_that_makes_no_sense_is_not_taken_at_its_word() {
         vec![a_disk("a")],
         vec![a_disk("a"), Says::Read],
         vec![a_disk("a"), a_disk("b")],
-        vec![a_disk("a"), Says::Swapping],
-        vec![a_disk("a"), free()],
+        vec![a_disk("a"), Says::Swapping, Says::Empty, Says::Read],
+        vec![a_disk("a"), free(), Says::Empty, Says::Read],
         vec![a_disk("a"), a_part(1)],
-        vec![a_disk("a"), Says::Empty, Says::Empty],
-        vec![a_disk("a"), Says::Empty, Says::Gpt],
-        vec![a_disk("a"), Says::Empty, free()],
-        vec![a_disk("a"), Says::Gpt, Says::Empty],
+        vec![a_disk("a"), Says::Empty, Says::Empty, Says::Read],
+        vec![a_disk("a"), Says::Empty, Says::Gpt, Says::Read],
+        vec![a_disk("a"), Says::Empty, free(), Says::Read],
+        vec![a_disk("a"), Says::Gpt, Says::Empty, Says::Empty, Says::Read],
+        vec![
+            a_disk("a"),
+            Says::Gpt,
+            Says::Swapping,
+            Says::Empty,
+            Says::Read,
+        ],
+        vec![a_disk("a"), Says::Gpt, free(), Says::Empty, Says::Read],
+        vec![
+            a_disk("a"),
+            Says::Missized(disks::Missized { sector: 512 }),
+            Says::Empty,
+        ],
         vec![a_disk("a"), Says::Gpt, a_part(1), Says::Read],
-        vec![a_disk("a"), Says::Gpt, a_part(1), free()],
-        vec![a_disk("a"), Says::Gpt, a_part(1), a_part(2)],
-        vec![a_disk("a"), Says::Gpt, a_part(1), Says::Swapping],
+        vec![
+            a_disk("a"),
+            Says::Gpt,
+            a_part(1),
+            free(),
+            Says::Empty,
+            Says::Read,
+        ],
+        vec![
+            a_disk("a"),
+            Says::Gpt,
+            a_part(1),
+            a_part(2),
+            Says::Empty,
+            Says::Read,
+        ],
+        vec![
+            a_disk("a"),
+            Says::Gpt,
+            a_part(1),
+            Says::Swapping,
+            Says::Empty,
+            Says::Read,
+        ],
         vec![
             a_disk("a"),
             Says::Gpt,
@@ -383,36 +431,164 @@ async fn a_server_that_makes_no_sense_is_not_taken_at_its_word() {
     }
 }
 
-/// A server that says `says` over and over.
-async fn endless(
-    says: [list::Listing; 2],
-    first: Vec<list::Listing>,
-) -> Result<Vec<Disk>, NotListed> {
-    let says = first
-        .into_iter()
-        .chain(says.into_iter().cycle().take(20_000));
-    told(says.collect(), list::Listing::Listed).await
+#[tokio::test]
+async fn what_has_a_part_for_itself_is_told_of_once_and_where_it_is() {
+    let held = Held::of(vec![0; 2 * MIB as usize]);
+    let part = |name: &str, start| KnownPart {
+        name: name.to_owned(),
+        start,
+        uses: Vec::new(),
+    };
+    let uses = async |is_held: &[&'static str], mounted: bool| {
+        let mut disk = known("sda", &held);
+        disk.parts = vec![part("sda1", 7), part("sda2", 8)];
+        if mounted {
+            disk.uses = vec![Use::Swap];
+            disk.parts[0].uses = vec![Use::Mounted("/".to_owned())];
+        }
+        let made = Made {
+            disks: Ok(vec![(disk, Some(held.clone()))]),
+            opened: Arc::default(),
+            answer: Mutex::new(channel().1),
+            held: is_held.to_vec(),
+        };
+        // The disk has no table, so what uses its parts uses the disk.
+        listed(&Server::of(made))
+            .await
+            .expect("listed")
+            .remove(0)
+            .uses
+    };
+    assert_eq!(uses(&[], false).await, []);
+    assert_eq!(uses(&["sda"], false).await, [Use::Held]);
+    assert_eq!(uses(&["sda", "sda2"], false).await, [Use::Held]);
+    let mounted = || Use::Mounted("/".to_owned());
+    assert_eq!(uses(&["sda", "sda1"], true).await, [Use::Swap, mounted()]);
+    assert_eq!(
+        uses(&["sda2"], true).await,
+        [Use::Swap, mounted(), Use::Held]
+    );
+}
+
+#[tokio::test]
+async fn listings_that_no_one_waits_for_leave_nothing_behind() {
+    let disk = Held::of(vec![0; 2 * MIB as usize]);
+    let (server, _, let_answer) = serving(vec![(known("sda", &disk), None)]);
+    let before = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+    for _ in 0..50 {
+        drop(server.list());
+    }
+    let left = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+            - before
+    };
+    assert!(left() >= 50);
+    for _ in 0..1000 {
+        if left() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert_eq!(left(), 0);
+    drop(let_answer);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_server_that_goes_on_without_end_is_stopped() {
     use list::Listing as Says;
-    let about_one = endless(
-        [Says::Swapping, Says::Swapping],
-        vec![a_disk("a"), Says::Empty],
-    )
-    .await;
-    assert_eq!(about_one, Err(NotListed::Fault));
-    let some = vec![[a_disk("a"), Says::Empty, Says::Read]; 1_000].concat();
+    let listed = async |uses: Vec<Says>| {
+        let says = [vec![a_disk("a"), Says::Empty], uses, vec![Says::Read]].concat();
+        let disks = told(says, Says::Listed).await;
+        disks.map(|disks| disks[0].uses.len())
+    };
+    // There are four more messages.
+    let most = MESSAGES - 4;
+    assert_eq!(listed(vec![Says::Swapping; most]).await, Ok(most));
     assert_eq!(
-        told(some.clone(), Says::Listed)
-            .await
-            .expect("listed")
-            .len(),
-        1_000
+        listed(vec![Says::Swapping; most + 1]).await,
+        Err(NotListed::Fault)
     );
-    let many = [some, vec![a_disk("a"), Says::Empty, Says::Read]].concat();
-    assert_eq!(told(many, Says::Listed).await, Err(NotListed::Fault));
+    // The disk itself has 16 bytes of text.
+    let at = |length| {
+        Says::from(disks::Mounted {
+            at: "/".repeat(length),
+        })
+    };
+    let long = vec![at(4096); TEXT / 4096 - 1];
+    let last = |length| [long.clone(), vec![at(length)]].concat();
+    assert_eq!(listed(last(4096 - 16)).await, Ok(TEXT / 4096));
+    assert_eq!(listed(last(4096 - 15)).await, Err(NotListed::Fault));
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_text_counts() {
+    use list::Listing as Says;
+    let name = || "x".repeat(256);
+    let kind = || "x".repeat(32);
+    let of_disk = |says: Says| [a_disk("a"), Says::Gpt, says];
+    // What each has of text, in bytes.
+    let each: [(Says, usize); 8] = [
+        (
+            disks::Part {
+                number: 1,
+                name: name(),
+                start: 0,
+                length: 1,
+            }
+            .into(),
+            256,
+        ),
+        (
+            disks::Filesystem {
+                kind: kind(),
+                name: name(),
+                counted: false,
+                used: 0,
+            }
+            .into(),
+            288,
+        ),
+        (disks::Encrypted { kind: kind() }.into(), 32),
+        (disks::Member { kind: kind() }.into(), 32),
+        (disks::Unread { reason: name() }.into(), 256),
+        (disks::Under { device: name() }.into(), 256),
+        (disks::Open { program: name() }.into(), 256),
+        (Says::Held, 0),
+    ];
+    for (says, length) in each {
+        assert_eq!(
+            crate::client::text(&heard(says.clone()).await),
+            length,
+            "{:?}",
+            of_disk(says)
+        );
+    }
+    assert_eq!(crate::client::text(&heard(a_disk("a")).await), 16);
+}
+
+/// A message as a client gets it.
+async fn heard(says: list::Listing) -> list::Received {
+    let bindings = disks::server::Bindings {
+        list: list::Server::new(list::ServerSources {
+            context: |_| (),
+            listing: move |_, _| stock::list(vec![says.clone()], list::Listing::Listed),
+        }),
+    };
+    let sides = sides_as(&disks::contract(), disks::client::SIDE).await;
+    let (client, serving, _session) = sides.expect("both sides");
+    let client = Client::<Memory>::bindings()
+        .run(client)
+        .expect("the client");
+    let _serving = bindings.run(serving).expect("the server");
+    let said = client.list.open_awaited(disks::List, ());
+    match said.expect("asked").next().await {
+        contracts_behaviors::typed::Next::Received(said) => said,
+        contracts_behaviors::typed::Next::End(end) => panic!("{end:?}"),
+    }
 }
 
 #[tokio::test]
@@ -430,14 +606,20 @@ async fn a_lost_session_ends_a_listing_and_the_next_says_so_too() {
 
 #[tokio::test(start_paused = true)]
 async fn a_listing_that_is_dropped_makes_room_for_another() {
-    let (server, ..) = serving(Vec::new());
-    let (client, _serving, _) = joined(server.bindings()).await;
+    // A server that says nothing.
+    let bindings = disks::server::Bindings {
+        list: list::Server::new(list::ServerSources {
+            context: |_| (),
+            listing: |_, _| stock::once(std::future::pending::<list::Listing>()),
+        }),
+    };
+    let (client, _serving, _) = joined(bindings).await;
     let mut held = Vec::new();
     for _ in 0..4 {
         held.push(within(client.list()).await.expect("asked"));
     }
-    idle().await;
     for _ in 0..8 {
+        idle().await;
         held.remove(0);
         held.push(within(client.list()).await.expect("asked"));
     }

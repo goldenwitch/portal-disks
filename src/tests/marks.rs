@@ -52,6 +52,16 @@ fn each_kind_of_thing_is_known_by_its_mark() {
         found(&[(3, b"-FVE-FS-")]),
         Holds::Encrypted("bitlocker".to_owned())
     );
+    let to_go = b"\x3B\xD6\x67\x49\x29\x2E\xD8\x4A\x83\x99\xF6\xA3\x39\xE3\xD0\x01";
+    let to_go: [(usize, &[u8]); 3] = [(82, b"FAT32   "), (510, &[0x55, 0xAA]), (424, to_go)];
+    assert_eq!(found(&to_go), Holds::Encrypted("bitlocker".to_owned()));
+    let vmfs = MIB as usize;
+    assert_eq!(
+        found(&[(vmfs, &[0x0D, 0xD0, 0x01, 0xC0])]),
+        named("vmfs", "", None)
+    );
+    // Nothing is before the first MiB, and something after it.
+    assert_eq!(found(&[(2 * vmfs - 1, b"x")]), Holds::Unknown);
     for sector in 0..4 {
         let marks: [(usize, &[u8]); 2] = [
             (sector * 512, b"LABELONE"),
@@ -66,8 +76,16 @@ fn each_kind_of_thing_is_known_by_its_mark() {
         named("xfs", "data", None)
     );
     let used = &5000_u64.to_le_bytes();
-    let btrfs: [(usize, &[u8]); 3] = [(65600, b"_BHRfS_M"), (65835, b"pool"), (65656, used)];
+    let btrfs: [(usize, &[u8]); 4] = [
+        (65600, b"_BHRfS_M"),
+        (65835, b"pool"),
+        (65656, used),
+        (65672, &[1]),
+    ];
     assert_eq!(found(&btrfs), named("btrfs", "pool", Some(5000)));
+    // On two disks, the count is of both.
+    let two = [btrfs[0], btrfs[1], btrfs[2], (65672, &[2])];
+    assert_eq!(found(&two), named("btrfs", "pool", None));
     assert_eq!(
         found(&[(32769, b"CD001"), (32808, b"INSTALLER   ")]),
         named("iso9660", "INSTALLER", None)
@@ -80,11 +98,98 @@ fn each_kind_of_thing_is_known_by_its_mark() {
 }
 
 #[test]
-fn a_fat_filesystem_has_the_mark_of_a_first_sector_too() {
-    let fat = |label: &'static [u8]| [(82, &b"FAT32   "[..]), (71, label), (510, &[0x55, 0xAA])];
-    assert_eq!(found(&fat(b"STICK      ")), named("fat", "STICK", None));
-    assert_eq!(found(&fat(b"NO NAME    ")), named("fat", "", None));
-    assert_eq!(found(&fat(b"STICK      ")[..2]), Holds::Unknown);
+fn a_part_of_one_mebibyte_has_room_for_a_raid() {
+    for (length, holds) in [
+        (MIB, Holds::Member("raid".to_owned())),
+        (MIB - 512, Holds::Unknown),
+    ] {
+        let mut bytes = vec![0; length as usize];
+        bytes[(length / 65536 - 1) as usize * 65536..][..4].copy_from_slice(&RAID);
+        assert_eq!(holds::read(&Held::of(bytes)).expect("read").0, holds);
+    }
+}
+
+#[test]
+fn a_fat_filesystem_is_told_from_another_by_its_number() {
+    for (kind, at, number) in [
+        (b"FAT32   ", 82, 67),
+        (b"FAT16   ", 54, 39),
+        (b"FAT12   ", 54, 39),
+    ] {
+        let held = with(&[(at, kind), (510, &[0x55, 0xAA]), (number, b"1234")]);
+        assert_eq!(holds::read(&held).expect("read").1, b"1234");
+    }
+}
+
+/// A FAT filesystem with these entries in its root folder.
+fn fat(wide: bool, entries: &[(&[u8; 11], u8)]) -> Holds {
+    // Sectors of 512 bytes, four of them to a cluster, one before the two tables, and those of three each.
+    let mut marks: Vec<(usize, Vec<u8>)> = vec![
+        (510, vec![0x55, 0xAA]),
+        (11, vec![0, 2]),
+        (13, vec![4]),
+        (14, vec![1]),
+        (16, vec![2]),
+    ];
+    let root = if wide {
+        // The root folder is in cluster 5, the first of which is 2.
+        marks.extend([
+            (82, b"FAT32   ".to_vec()),
+            (71, b"OLD NAME   ".to_vec()),
+            (36, vec![3]),
+            (44, vec![5]),
+        ]);
+        (7 + 3 * 4) * 512
+    } else {
+        marks.extend([
+            (54, b"FAT16   ".to_vec()),
+            (43, b"OLD NAME   ".to_vec()),
+            (22, vec![3]),
+            (17, vec![64]),
+        ]);
+        7 * 512
+    };
+    for (n, (name, kind)) in entries.iter().enumerate() {
+        marks.push((root + 32 * n, [&name[..], &[*kind]].concat()));
+    }
+    let marks: Vec<_> = marks.iter().map(|(at, mark)| (*at, &mark[..])).collect();
+    found(&marks)
+}
+
+#[test]
+fn a_fat_filesystem_is_called_as_its_root_folder_says() {
+    for wide in [false, true] {
+        let file = (b"A       TXT", 0x20);
+        let piece = (b"Aa\0.\0t\0x\0t\0", 0x0F);
+        let deleted = (b"\xE5LD        ", 0x08);
+        let entries = [
+            piece,
+            file,
+            deleted,
+            (b"STICK      ", 0x28),
+            (b"SECOND     ", 0x08),
+        ];
+        assert_eq!(fat(wide, &entries), named("fat", "STICK", None));
+        assert_eq!(fat(wide, &entries[..3]), named("fat", "", None));
+        // What comes after an empty entry isn't there.
+        assert_eq!(
+            fat(wide, &[(&[0; 11], 0), entries[3]]),
+            named("fat", "", None)
+        );
+    }
+    // It ends in the mark of a first sector too, and a root folder that isn't there has no name.
+    let marks: [(usize, &[u8]); 2] = [(82, b"FAT32   "), (510, &[0x55, 0xAA])];
+    assert_eq!(found(&marks[..1]), Holds::Unknown);
+    for cluster in [0, 1, 0xFF] {
+        let marks = [
+            marks[0],
+            marks[1],
+            (11, &[0, 2]),
+            (13, &[128]),
+            (44, &[cluster]),
+        ];
+        assert_eq!(found(&marks), named("fat", "", None));
+    }
 }
 
 #[test]
@@ -105,8 +210,10 @@ fn an_ext_filesystem_is_told_by_what_it_can_do() {
     };
     let small = Some(60 * 4096);
     assert_eq!(ext(0, 0x02, 0x03), named("ext2", "", small));
-    assert_eq!(ext(0x04, 0x06, 0x07), named("ext3", "", small));
+    assert_eq!(ext(0x04, 0x12, 0x07), named("ext3", "", small));
     assert_eq!(ext(0x04, 0x42, 0), named("ext4", "", small));
+    // It is mounted, or wasn't closed properly, and the count can be an old one.
+    assert_eq!(ext(0x04, 0x46, 0), named("ext4", "", None));
     assert_eq!(ext(0x04, 0x02, 0x08), named("ext4", "", small));
     assert_eq!(
         ext(0x04, 0xC2, 0),
@@ -156,7 +263,7 @@ fn a_part_can_be_smaller_than_what_is_looked_at() {
     for length in [0, 512, 4096, 65536, MIB as usize - 512, MIB as usize] {
         let empty = Held::of(vec![0; length]);
         assert_eq!(holds::read(&empty).expect("read").0, Holds::Empty);
-        assert_eq!(holds::whole(&empty).expect("read"), None);
+
         assert_eq!(table::read(&empty, 512).expect("read"), Table::None);
     }
 }
@@ -164,7 +271,7 @@ fn a_part_can_be_smaller_than_what_is_looked_at() {
 #[test]
 fn an_end_that_can_not_be_read_hides_nothing_that_the_start_says() {
     let mut held = with(&[(3, b"NTFS    ")]);
-    held.readable = MIB;
+    held.readable = 2 * MIB;
     assert_eq!(holds::read(&held).expect("read").0, named("ntfs", "", None));
 }
 
@@ -245,7 +352,7 @@ fn a_gpt_is_read_in_the_disk_s_own_sectors() {
         );
         assert_eq!(
             table::read(&held, other).expect("read"),
-            Table::Missized(sector)
+            Table::Missized(sector, parts)
         );
         // Without the sector that says that there is one, there is none.
         let mut bytes = held.bytes;

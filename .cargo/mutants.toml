@@ -1,0 +1,4 @@
+exclude_re = [
+    # Only root can have a device for itself, and the tests aren't run as root.
+    "is_held",
+]

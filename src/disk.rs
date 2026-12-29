@@ -18,6 +18,9 @@ pub struct Disk {
     pub removable: bool,
     pub read_only: bool,
     pub has: Has,
+    /// Where it has parts, what the mark says that the whole disk also has: it is encrypted, or part of a RAID or of LVM. The
+    /// mark can be an old one, and then the parts are what counts. If it isn't, they are of what the RAID has.
+    pub also: Option<Holds>,
     /// What has the disk itself in use. A part's is with the part.
     pub uses: Vec<Use>,
     pub etag: Etag,
@@ -101,6 +104,8 @@ pub enum Use {
     Under(String),
     /// A program of this name has it open.
     Open(String),
+    /// Something that the server can't name.
+    Held,
 }
 
 /// The server's mark for a disk as it was listed. One that is divided in another way, or has another filesystem on it, has
