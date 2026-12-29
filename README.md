@@ -8,6 +8,7 @@ connect computers for their own reasons, such as [Portal Rescue](https://github.
 
 - [The journeys](design/README.md): what people do with it, and how to tell that it worked.
 - [How it works](design/how-it-works.md): listings, changes, the journal and the rules.
+- [What becomes of a change](design/changes.md): its states, charted, and what is there after it was cut off.
 - [Walkthroughs](design/walkthroughs.md): what happens, step by step, in each thing that a person does.
 - [Vocabulary](design/vocabulary.md)
 
@@ -20,6 +21,7 @@ cargo fmt --all -- --check
 cargo test --workspace --all-targets
 cargo test --workspace --doc
 cargo clippy --workspace --all-targets -- -D warnings
+python3 model/change.py
 ci/spdx.sh
 ```
 

@@ -43,6 +43,11 @@ jobs:
         if: runner.os == 'Linux'
         run: ci/spdx.sh
 
+      # The rules of design/changes.md, over every way that a change can go.
+      - name: What becomes of a change
+        if: runner.os == 'Linux'
+        run: python3 model/change.py
+
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check

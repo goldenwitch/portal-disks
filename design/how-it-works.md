@@ -144,7 +144,8 @@ it writes anything else in a last step on a filesystem, or in a change that eras
 disk, the last MiB is cleared too, since a table has its second half there. What belongs in those places is written
 last.
 
-The table itself is written one half after the other, so that one half is whole at any time.
+The table itself is written one half after the other, so that one half is whole at any time. [What becomes of a
+change](changes.md) has the order of it all.
 
 ### Marks of what was there
 
@@ -189,7 +190,8 @@ Before the server finishes or reverses a last step, it reads the sectors that it
 neither what was there, nor what belongs there, nor the note, something else has written to the disk since. The server
 then writes nothing, and says so. A sector that can't be read is written, since a power failure can leave one so, and
 the disk is said to fail only if that fails too. Before the server goes on with a disk image or a format, it checks
-that the disk has the note with that change's name.
+that the disk has the note with that change's name, or that [all or nothing of the change was
+done](changes.md#erasing).
 
 ## Rules
 
