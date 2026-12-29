@@ -9,9 +9,10 @@ vocabulary](vocabulary.md) defines the words.
 
 The journal's record is the state. What the server has in its memory is not, since that is gone after a power failure.
 So there are five states, which are round here, and each arrow between them is something that the journal has been told
-and has said that it has.
+and has said that it has. Not done is drawn twice, and is the same state.
 
 ```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 90, "rankSpacing": 70}}}%%
 flowchart TB
     classDef rest stroke-width:4px
     asked[Asked for, and checked]
@@ -20,19 +21,19 @@ flowchart TB
     erasing([Erasing]):::rest
     done([Done]):::rest
     not([Not done]):::rest
+    nothing([Not done]):::rest
 
     asked -- "it is prepared first" --> begun
     asked -- "it erases from the start" --> erasing
 
+    begun -- "stopped, failed<br/>or cut off" --> not
     begun -- "the tool is done: the journal<br/>has the blocks, old and new" --> ready
-    begun -- "stopped, failed or cut off" --> not
 
-    ready -- "the last step, or finished" --> done
     ready -- "reversed" --> not
+    ready -- "the last step,<br/>or finished" --> done
 
-    erasing -- "the next stretch" --> erasing
-    erasing -- "all of it was read back" --> done
-    erasing -- "cut off before the note<br/>was on the disk" --> not
+    erasing -- "all of it was<br/>read back" --> done
+    erasing -- "cut off before the note<br/>was on the disk" --> nothing
 ```
 
 | State | On the disk | If the server starts again |
