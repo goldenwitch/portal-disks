@@ -45,13 +45,24 @@ and the library is what it calls.
 5. The space after the part is free.
 
 - **Windows is asleep:** after an ordinary shutdown, Windows can have left its memory on the disk, to start faster.
-  The person is told to start Windows, and to choose *Restart* there, and not *Shut down*.
+  The person is told to start Windows, and to choose *Restart* there, and not *Shut down*. If Windows doesn't start,
+  or they don't want to, they can [discard its sleep](#discard-a-sleep).
 - **Windows has to check the disk:** it was resized since Windows last ran, or Windows was cut off. The person is told
   to start Windows once.
-- **It is encrypted:** the person is told to turn the encryption off in the system that has it.
+- **It is encrypted:** the person is told to turn the encryption off in the system that has it, and that the part can
+  otherwise only be erased.
 - **It can't be that small:** they are told the smallest size, before anything is changed.
 - **More is held back than the application allows:** nothing is changed. The person can resize in several goes, by
   less each time. Windows has to start between two of them.
+
+## Discard a sleep
+
+1. The person chooses a change to a disk that a system is asleep on, or sees in the listing that one is. The application
+   says which system it is, and that discarding its sleep loses what wasn't saved in it, such as an open document.
+2. They agree. The server discards it, and the application lists the disks again.
+3. The disk can be changed as any other. The person asks for the change that they wanted.
+
+- **The filesystem can't be brought in order:** nothing is changed. The person can start that system, or erase the part.
 
 ## Make a part
 

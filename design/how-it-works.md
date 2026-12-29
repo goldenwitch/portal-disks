@@ -28,6 +28,7 @@ The client asks for the server's disks. The server reads them anew each time, an
   how much of it is used, where the server can tell
 - each stretch of the disk that is in no part
 - what is [in use](vocabulary.md), and by what
+- a system that is [asleep](#a-system-that-is-asleep) on it, or may have had it in use when it went to sleep
 - what the server's application [protects](#what-is-refused), and why
 - a change to it that was cut off, if its [note](#the-note) or the journal says so
 - its **etag**
@@ -49,6 +50,7 @@ The client asks for one **change** at a time to a disk. It is one of these:
 | Format a part | Puts an empty filesystem on it. | What is on the part |
 | Format a disk | Gives it an empty table. | Everything on the disk |
 | Write a disk image | Writes it to a part or a whole disk, and checks it. | What is on the part, or everything on the disk |
+| Discard a sleep | Discards the memory that a sleeping system left on a part. | Unsaved work in that system |
 
 - The library knows from the listing what a change erases, so the client's application can say it before it asks for
   the change.
@@ -75,28 +77,43 @@ The server checks these before it begins, and says which it was:
   not why. Protecting a disk protects all that is on it, and a disk with a protected part can't be changed as a whole.
   The server asks again before it finishes or reverses a change.
 - **It can't be told from another:** two disks there have the same model, serial and size.
-- **It is encrypted, or part of a RAID or of LVM.** Those are listed, and not changed. Neither is a whole disk that
-  has one.
-- **A system is asleep:** Windows or Linux left its memory on one of the computer's disks, to go on from there. It
-  would write what it remembers over a change to any disk that it had in use. So nothing is changed but to erase the
-  disk or the part that it sleeps on. The server can't look into an encrypted part, so it says that it doesn't know
-  about a system there.
+- **It is to be resized, and is encrypted, or part of a RAID or of LVM.** Those can only be erased. The person is told
+  that this can take with it what is on the other disks of the same RAID or LVM. The server also takes out what marks
+  a part or a disk as one of those, wherever on it that is.
+- **A system is [asleep](#a-system-that-is-asleep) on that disk,** unless the change discards its sleep, or erases the
+  part or the disk that it sleeps on.
 - **What is on the part doesn't allow a resize:** Windows has to check it first, it is damaged, or it is a kind that
-  can't be resized. The server looks for a sleeping Windows and for an NTFS filesystem that wasn't closed properly,
-  since `ntfsresize` would resize both.
-- **The table doesn't allow it:** it is MBR, and the change is to the table. Or it was made for sectors of another size
-  than the disk has, as when a disk was moved out of a USB case, and the disk can then be changed only as a whole.
+  can't be resized. The server itself looks for a sleeping Windows and for an NTFS filesystem that wasn't
+  closed properly, since `ntfsresize` would resize both.
+- **The table doesn't allow it:** it is MBR, and the change is to the table. Or it was made for sectors of another
+  size than the disk has, as when a disk was moved out of a USB case, and the disk can then be changed only as a
+  whole.
 - **There isn't room,** or the disk can't be written to.
 - **Another change to that disk is under way or cut off,** or there is no [journal](#the-journal).
 
+### A system that is asleep
+
+Windows and Linux can leave their memory on a disk, to go on from there at the next start. Windows often does so at an
+ordinary shutdown. When such a system wakes, it writes what it remembers over what was changed meanwhile.
+
+- The server finds one by the memory that it left: a file of Windows', or a Linux swap part.
+- It can't see one that sleeps in an encrypted part, or a Linux that sleeps in a file. Where there is an encrypted
+  part, the listing says that the server can't tell.
+- Another disk can be changed. If a filesystem on it wasn't closed properly, the listing says that the sleeping system
+  may have had it in use, and would damage it when it wakes. The person can discard the sleep first.
+- To **discard** the sleep of Windows, the server first makes the changes that the filesystem's own log has and its
+  files lack, and then removes the file with the memory. For Linux, it makes the swap part an ordinary one again. Either is
+  prepared first, like a resize, and the system then starts anew.
+- If the log can't be applied, or the filesystem isn't whole afterwards, the outcome is *not done*.
+
 ## Two ways to change a disk
 
-**A change that is prepared first** is making, deleting or resizing a part, or formatting a disk. The disk is as it
-was until all of the change is ready:
+**A change that is prepared first** is making, deleting or resizing a part, formatting a disk, or discarding a sleep.
+The disk is as it was until all of the change is ready:
 
-1. If the change makes or resizes a filesystem, the filesystem's own tool, such as `ntfsresize`, works on a view of
-   the part that the server gives it, and not on the part. The server tells the tool where the part starts and how
-   large the disk's sectors are.
+1. If the change makes, resizes or mends a filesystem, the filesystem's own tool, such as `ntfsresize`, works on a
+   view of the part that the server gives it, and not on the part. The server tells the tool where the part starts and
+   how large the disk's sectors are.
 2. What the tool writes where the filesystem had nothing goes to the disk at once. That is nearly everything, as it is
    where the tool moves files to. What it writes over anything that the filesystem had is **held back**, in the
    server's memory. The disk still has the whole old filesystem.

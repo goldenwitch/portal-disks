@@ -14,9 +14,11 @@ Files'](https://github.com/goldenwitch/portal-files/blob/main/design/vocabulary.
 - **Etag**: the server's mark for a disk as a listing described it. The client can only compare it with another of the
   same disk's, and send it back.
 - **In use**: held by something on the server: mounted, used as swap, built into another device, or open in a program.
+- **Asleep**: said of a system that isn't running, and left its memory on a disk to go on from there. That memory is
+  its **sleep**.
 - **Protected**: said by the server's application not to be for changing.
-- **Change**: one thing that is asked for to one disk: a part made, deleted, resized or formatted, a disk formatted,
-  or a disk image written.
+- **Change**: one thing that is asked for to one disk: a part made, deleted, resized or formatted, a disk formatted, a
+  disk image written, or a sleep discarded.
 - **Block**: 4,096 bytes of a disk, at a multiple of that.
 - **Held back**: written by a tool to a place where the old filesystem has something, and kept in memory, not yet
   written to the disk.
