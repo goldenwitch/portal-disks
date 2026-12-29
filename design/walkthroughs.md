@@ -57,12 +57,15 @@ and the library is what it calls.
 
 ## Discard a sleep
 
-1. The person chooses a change to a disk that a system is asleep on, or sees in the listing that one is. The application
-   says which system it is, and that discarding its sleep loses what wasn't saved in it, such as an open document.
+1. The person chooses a change to a disk that a system is asleep on, or sees in the listing that one is. The
+   application says which system it is, and that discarding its sleep loses what wasn't saved in it, such as an open
+   document, and can lose files that were saved shortly before. Starting that system is safer, if it can be.
 2. They agree. The server discards it, and the application lists the disks again.
-3. The disk can be changed as any other. The person asks for the change that they wanted.
+3. If no other system sleeps on the disk, it can be changed as any other. The person asks for the change that they
+   wanted.
 
-- **The filesystem can't be brought in order:** nothing is changed. The person can start that system, or erase the part.
+- **The filesystem can't be brought in order:** nothing is changed. The person can start that system, or erase the
+  part.
 
 ## Make a part
 
@@ -92,7 +95,8 @@ smaller than its part, as after a disk image, a resize to the size that the part
    Then it writes what belongs in the note's place, and reads that back too.
 
 - **The person stops it, or the application can't get the rest:** it is cut off. The person is told how much was
-  written over at most, and that what is past that has what it had before.
+  written over at most, and that what is past that has what it had before, but for the
+  [marks](how-it-works.md#marks-of-what-was-there) that were taken out.
 - **It is longer than was said, or than the disk:** it is cut off, and the person is told that.
 - **What is read back is something else:** it is cut off, and the outcome says that it was the disk. Finishing it
   writes from the first stretch that differs.
