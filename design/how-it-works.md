@@ -29,11 +29,13 @@ The client asks for the server's disks. The server reads them anew each time, an
 - each stretch of the disk that is in no part
 - what is [in use](vocabulary.md), and by what
 - what the server's application [protects](#what-is-refused), and why
+- a change to it that was cut off, if its [note](#the-note) or the journal says so
 - its **etag**
 
-The server makes the etag from the rest of what it lists of that disk, without what changes while a disk is merely
-used: how much is used, and by what. So a disk that has the same etag is still the one that the person saw, with the
-same parts and the same kinds of thing on them. It can miss a change to files.
+The server makes the etag from what it lists of the disk, and from the identifiers in its table and its filesystems.
+It leaves out what changes while a disk is merely used, such as how much is used, and by what. So a disk that has the
+same etag is still the one that the person saw, divided in the same way and with the same filesystems. It can miss a
+change to files.
 
 ## Changes
 
@@ -53,10 +55,10 @@ The client asks for one **change** at a time to a disk. It is one of these:
 - NTFS and ext4 filesystems can be resized, and those and FAT be made.
 - Tables are GPT. A disk with an MBR table is listed with its parts. A part of it can be formatted or have a disk
   image written to it, and its table can only be replaced, by formatting the disk or writing a disk image to it.
-- A part keeps its start, its number and its identifiers through every change, so that a system that starts from it
-  still finds it.
-- The client's application gives each change a name. By that name it can ask how far the change is, stop it, and ask
-  for the outcome, in a later session too.
+- A part keeps its number and the identifiers that the table has for it when it is resized or formatted, and when
+  another part is changed, so that a system that starts from it still finds it.
+- The client's library gives each change a random **name**. A request that comes twice by one name is one change. By
+  that name the application can ask how far the change is, stop it, and ask for the outcome, in a later session too.
 - The server's application can ask for the same changes, and sees all that are under way.
 
 How small and how large a part can be is a question of its own, since the server has to read the filesystem to answer,
@@ -70,12 +72,20 @@ The server checks these before it begins, and says which it was:
 - **It is in use:** what the change touches is mounted, is swap, has another device built on it, or is open in a
   program. The server names which. Another part of the disk can be in use, unless the change is to the whole disk.
 - **It is protected:** the server's application says, for each disk and each part, whether it may be changed, and if
-  not why. A disk with a protected part can't be changed as a whole.
+  not why. Protecting a disk protects all that is on it, and a disk with a protected part can't be changed as a whole.
+  The server asks again before it finishes or reverses a change.
 - **It can't be told from another:** two disks there have the same model, serial and size.
 - **It is encrypted, or part of a RAID or of LVM.** Those are listed, and not changed. Neither is a whole disk that
   has one.
-- **What is on the part doesn't allow a resize:** Windows is asleep on it, Windows has to check it first, it is
-  damaged, or it is a kind that can't be resized.
+- **A system is asleep:** Windows or Linux left its memory on one of the computer's disks, to go on from there. It
+  would write what it remembers over a change to any disk that it had in use. So nothing is changed but to erase the
+  disk or the part that it sleeps on. The server can't look into an encrypted part, so it says that it doesn't know
+  about a system there.
+- **What is on the part doesn't allow a resize:** Windows has to check it first, it is damaged, or it is a kind that
+  can't be resized. The server looks for a sleeping Windows and for an NTFS filesystem that wasn't closed properly,
+  since `ntfsresize` would resize both.
+- **The table doesn't allow it:** it is MBR, and the change is to the table. Or it was made for sectors of another size
+  than the disk has, as when a disk was moved out of a USB case, and the disk can then be changed only as a whole.
 - **There isn't room,** or the disk can't be written to.
 - **Another change to that disk is under way or cut off,** or there is no [journal](#the-journal).
 
@@ -85,11 +95,13 @@ The server checks these before it begins, and says which it was:
 was until all of the change is ready:
 
 1. If the change makes or resizes a filesystem, the filesystem's own tool, such as `ntfsresize`, works on a view of
-   the part that the server gives it, and not on the part.
+   the part that the server gives it, and not on the part. The server tells the tool where the part starts and how
+   large the disk's sectors are.
 2. What the tool writes where the filesystem had nothing goes to the disk at once. That is nearly everything, as it is
-   where the tool moves files to. What it writes over anything that was in use is **held back**, in the server's
-   memory. The disk still has the whole old filesystem.
-3. When the tool is done, the server checks the new filesystem in the view.
+   where the tool moves files to. What it writes over anything that the filesystem had is **held back**, in the
+   server's memory. The disk still has the whole old filesystem.
+3. When the tool is done, the server checks the new filesystem in the view, and that the disk's table is still the one
+   that it read before it began.
 4. The server sends the journal the blocks that it held back and the new table, each with what is on the disk in that
    place now.
 5. Once the journal has them, the server writes them to the disk. This is the **last step**, and takes seconds.
@@ -98,47 +110,67 @@ If anything stops it before the last step, there is nothing to put back. If it i
 journal has both what was there and what belongs there, so the change can be finished or reversed.
 
 **A change that erases from the start** is formatting a part or writing a disk image. The journal has which change it
-is, and for a disk image also how far it has come, so that it can go on. The server writes the first block last, and
-until then a note in its place says that the change isn't over. So a disk that is half written isn't taken for a whole
-one, by a computer's firmware or in a listing.
+is. For a disk image it also has how far the disk is known to have it, how far the server may have written, and a
+digest of each stretch. So a disk image can go on, and be checked as a whole at the end. The server writes no further
+than it has told the journal, so the person can be told the most that was written over.
+
+### The note
+
+Something that is half changed must not be taken for whole, by a computer that starts or by another program. So before
+it writes anything else in a last step on a filesystem, or in a change that erases from the start, the server puts a
+**note** at the start of the part or the disk, in place of its first MiB. The note has the change's name. For a whole
+disk, the last MiB is cleared too, since a table has its second half there. What belongs in those places is written
+last.
+
+The table itself is written one half after the other, so that one half is whole at any time.
 
 ## The journal
 
 The server's application attaches a **journal**, which stores a record of each change until the change is over and the
 application that asked for it has had the outcome. No change is made without one.
 
-- The library comes with a journal that works in a folder, and one that passes everything to the client, whose
+- The library comes with a journal that works in a folder, and one that passes everything to a client, whose
   application attaches one there. An application can write its own. It stores what it is given, gives it back, and
-  says when it has it safely.
+  says when it has it safely. The one in a folder refuses a folder that is in memory, or on the disk that is to be
+  changed.
+- There is one journal at a time for all of the server's disks. Where several clients are connected, the server's
+  application chooses whose it is.
 - When the server's application attaches the journal, the server reads which changes were cut off, and finds their
-  disks by model, serial and size.
-- While the journal can't be reached, a change that is prepared first goes on up to its last step, and waits there. A
-  disk image goes on being written.
+  disks by model, serial and size, and by the note if there is one.
+- While the journal can't be reached, a change waits before the next thing that it has to tell it.
+- What has a note that the journal has no record of can only be erased, by formatting it or writing a disk image to
+  it.
 
 ## Outcomes
 
-- **Done.** The outcome can say that Windows has to start once before the size can be changed again.
+- **Done.** The outcome can say that Windows has to start once before the size can be changed again, or that the
+  server has to restart before its system sees the parts as they are now.
 - **Not done:** the disk has what it had, and the outcome says why.
 - **Cut off:** something stopped the change after it had begun to erase, or in its last step. The outcome says how far
   it had come, and what stopped it. An error of the disk is told apart from every other.
 
-One that was cut off can be:
+The journal erases its record once the application has had an outcome of *done* or *not done*. One that was cut off
+stays, until it is:
 
 - **finished:** the last step is done again, the part is formatted again, or the disk image goes on
 - **reversed,** if it was one that is prepared first: the server puts back what was in those blocks
-- **forgotten:** the journal's record is erased, and the disk stays as it is, which can be damaged
+- **forgotten:** the record is erased, and the disk stays as it is. If it has a note, that part or disk can then only
+  be erased.
 
-Before it finishes or reverses a last step, the server reads the sectors that it is about to write. If one holds
-neither what was there nor what belongs there, something else has written to the disk since. The server then writes
-nothing, and says so.
+Before the server finishes or reverses a last step, it reads the sectors that it is about to write. If one holds
+neither what was there, nor what belongs there, nor the note, something else has written to the disk since. The server
+then writes nothing, and says so. A sector that can't be read is written, since a power failure can leave one so, and
+the disk is said to fail only if that fails too. Before the server goes on with a disk image or a format, it checks
+that the disk has the note with that change's name.
 
 ## Rules
 
 - A server MUST NOT write to a disk outside what the change touches: its part, its free space, or the table.
 - A server MUST NOT begin a change before the journal has said that it has the record of it, or the last step before
   the journal has said that it has the blocks.
-- Before the last step, and before it says how far a disk image was written, a server MUST have had the disk keep all
-  that it wrote before.
+- A server MUST have the disk keep what it wrote, past the disk's own memory, before the last step, after the note,
+  before what it writes in the note's place, and before it tells the journal how far a disk image has come or gives
+  the outcome *done*.
 - If what is held back is more than the server's application allows, the server MUST stop, and the outcome is *not
   done*.
 - From before its checks until the change is over, a server MUST have what the change touches opened so that the
@@ -147,5 +179,7 @@ nothing, and says so.
   was what the application gave.
 - A server MUST refuse every other change to a disk that has one that was cut off, until that is finished, reversed or
   forgotten.
-- Once the application has said that the computer is to restart, a server MUST begin nothing new, and MUST end each
-  last step.
+- Once the application has said that the computer is to restart, a server MUST begin nothing new, and MUST bring each
+  last step to its end.
+- After it changes a table, a server MUST have its system take up the new one, for each part, also where another part
+  of that disk is mounted. Where the system doesn't, the outcome MUST say so.

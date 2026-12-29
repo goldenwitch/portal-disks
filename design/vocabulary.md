@@ -18,9 +18,12 @@ Files'](https://github.com/goldenwitch/portal-files/blob/main/design/vocabulary.
 - **Change**: one thing that is asked for to one disk: a part made, deleted, resized or formatted, a disk formatted,
   or a disk image written.
 - **Block**: 4,096 bytes of a disk, at a multiple of that.
-- **Held back**: written by a tool, and kept in memory in place of being written to the disk, because the disk has
-  something in use there.
+- **Held back**: written by a tool to a place where the old filesystem has something, and kept in memory, not yet
+  written to the disk.
 - **Last step**: writing to the disk what was held back, and the new table.
+- **Note**: what the server puts at the start of a part or a disk while it is half changed, in place of what belongs
+  there.
+- **Name** of a change: random bytes by which both computers know it.
 - **Journal**: the record of the changes that aren't over.
 - **Cut off**: stopped with the disk neither as it was nor as it was to be.
 - **Outcome**: what came of a change: done, not done, or cut off.
