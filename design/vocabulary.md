@@ -27,7 +27,8 @@ Files'](https://github.com/goldenwitch/portal-files/blob/main/design/vocabulary.
   there.
 - **Name** of a change: random bytes by which both computers know it.
 - **Journal**: the record of the changes that aren't over.
-- **Cut off**: stopped with the disk neither as it was nor as it was to be.
+- **Cut off**: stopped where it has to be finished or reversed: once the journal has the blocks for the last step, or
+  once something was erased.
 - **Outcome**: what came of a change: done, not done, or cut off.
 - **Finish**, **reverse** and **forget**: to bring a change that was cut off to its end, to put back what was there,
   and to erase the record of it.

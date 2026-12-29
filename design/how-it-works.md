@@ -150,8 +150,8 @@ change](changes.md) has the order of it all.
 ### Marks of what was there
 
 A RAID, LVM, a filesystem or a sleep leaves marks in several places, by which a system would take the part for that
-again. When a part is made, deleted or formatted, a disk is formatted, or a disk image is written, the server takes
-out the old ones, before anything new is written. They count as written over.
+again. When a part is made or formatted, a disk is formatted, or a disk image is written, the server takes out the old
+ones. In what a last step writes over, they are among the blocks that the journal has.
 
 ## The journal
 
@@ -175,8 +175,9 @@ application that asked for it has had the outcome. No change is made without one
 - **Done.** The outcome can say that Windows has to start once before the size can be changed again, or that the
   server has to restart before its system sees the parts as they are now.
 - **Not done:** the disk has what it had, and the outcome says why.
-- **Cut off:** something stopped the change after it had begun to erase, or in its last step. The outcome says how far
-  it had come, and what stopped it. An error of the disk is told apart from every other.
+- **Cut off:** something stopped the change after it had begun to erase, or once the journal had the blocks for its
+  last step. The outcome says how far it had come, and what stopped it. An error of the disk is told apart from every
+  other.
 
 The journal erases its record once the application has had an outcome of *done* or *not done*. One that was cut off
 stays, until it is:
@@ -190,17 +191,16 @@ Before the server finishes or reverses a last step, it reads the sectors that it
 neither what was there, nor what belongs there, nor the note, something else has written to the disk since. The server
 then writes nothing, and says so. A sector that can't be read is written, since a power failure can leave one so, and
 the disk is said to fail only if that fails too. Before the server goes on with a disk image or a format, it checks
-that the disk has the note with that change's name, or that [all or nothing of the change was
-done](changes.md#erasing).
+that the disk has the note with that change's name, unless [that isn't written yet, or is being
+replaced](changes.md#erasing).
 
 ## Rules
 
 - A server MUST NOT write to a disk outside what the change touches: its part, its free space, or the table.
 - A server MUST NOT begin a change before the journal has said that it has the record of it, or the last step before
   the journal has said that it has the blocks.
-- A server MUST have the disk keep what it wrote, past the disk's own memory, before the last step, after the note,
-  before what it writes in the note's place, and before it tells the journal how far a disk image has come or gives
-  the outcome *done*.
+- A server MUST write in the order that [what becomes of a change](changes.md) gives, and have the disk keep what it
+  wrote, past the disk's own memory, where it says so.
 - If what is held back is more than the server's application allows, the server MUST stop, and the outcome is *not
   done*.
 - From before its checks until the change is over, a server MUST have what the change touches opened so that the

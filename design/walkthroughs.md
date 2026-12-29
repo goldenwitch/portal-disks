@@ -108,8 +108,7 @@ smaller than its part, as after a disk image, a resize to the size that the part
 2. The application asks which changes were cut off, and shows each: which disk, which change, and how far it had come.
 3. The person chooses to finish it, to reverse it where that can be, or to forget it.
 
-- **A change that is prepared first hadn't come to its last step:** it is *not done*, and the person can ask for it
-  again.
+- **It was still being prepared:** the change is *not done*, and the person can ask for it again.
 - **It was a disk image:** to finish it, the application gives the same one, from the place that the server names. If
   the application can't tell that it is the same, as by a file's etag, it gives it from the start, and the server
   compares that part with the digests in place of writing it. If it is another, the person can write that one from the
