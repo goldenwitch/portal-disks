@@ -301,6 +301,8 @@ async fn what_changes_how_text_is_shown_is_taken_out() {
             name: "\u{2066}x".to_owned(),
             counted: false,
             used: 9,
+            told: false,
+            asleep: false,
         }
         .into(),
         Says::Swapping,
@@ -374,6 +376,7 @@ async fn what_changes_how_text_is_shown_is_taken_out() {
         kind: "nt\u{fffd}fs".to_owned(),
         name: "\u{fffd}x".to_owned(),
         used: None,
+        asleep: None,
     };
     assert_eq!(one.holds, kept);
     let replaced = || "\u{fffd}".to_owned();
@@ -597,6 +600,8 @@ async fn all_text_counts() {
                 name: name(),
                 counted: false,
                 used: 0,
+                told: false,
+                asleep: false,
             }
             .into(),
             288,

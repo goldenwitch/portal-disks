@@ -63,10 +63,13 @@ jobs:
       - name: Test
         run: cargo test --workspace --all-targets
 
-      # On a disk of the kernel's own, which is a file that it uses as one.
+      # On a disk of the kernel's own, which it makes in memory.
       - name: Test as root
         if: runner.os == 'Linux'
-        run: sudo --preserve-env=PATH,HOME env "CARGO_TARGET_DIR=$PWD/target" "$(which cargo)" test --lib -- --ignored
+        run: |
+          sudo modprobe scsi_debug dev_size_mb=200
+          sudo udevadm settle
+          sudo --preserve-env=PATH,HOME env "CARGO_TARGET_DIR=$PWD/target" "$(which cargo)" test --lib -- --ignored
 
       # The code in the documentation.
       - name: Test the documentation

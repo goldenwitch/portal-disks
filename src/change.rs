@@ -193,11 +193,14 @@ impl Disk {
         if let Some(by) = self.uses.iter().find(holds_all) {
             return Err(Why::InUse(by.clone()));
         }
-        let asleep = |part: &&Part| part.holds == Holds::Swap { asleep: true };
-        let sleeper = self.parts().find(asleep).map(|part| part.number);
+        // There can be several, as where both Windows and Linux are.
+        let sleeps_beside = |number| {
+            let mut others = self.parts().filter(|part| Some(part.number) != number);
+            others.any(|part| part.holds.is_asleep())
+        };
         let number = match change {
             Change::Make { start, length, .. } => {
-                if sleeper.is_some() {
+                if sleeps_beside(None) {
                     return Err(Why::Asleep);
                 }
                 self.is_free(*start, *length)?;
@@ -220,7 +223,8 @@ impl Disk {
         if part.start < self.sector || self.overlapping(part.start, part.length).count() > 1 {
             return Err(Why::OddTable);
         }
-        if sleeper.is_some_and(|sleeper| sleeper != number) {
+        // To discard a sleep touches nothing but that part, or of two sleepers neither could be discarded.
+        if sleeps_beside(Some(number)) && !matches!(change, Change::Discard { .. }) {
             return Err(Why::Asleep);
         }
         let mbr = matches!(self.has, Has::Parts(Table::Mbr, _));
@@ -228,8 +232,8 @@ impl Disk {
             Change::Delete { .. } | Change::Resize { .. } if mbr => Err(Why::OldTable),
             Change::Resize { length, .. } => {
                 let kind = match &part.holds {
+                    holds if holds.is_asleep() => return Err(Why::Asleep),
                     Holds::Filesystem { kind, .. } => kind.as_str(),
-                    Holds::Swap { asleep: true } => return Err(Why::Asleep),
                     _ => "",
                 };
                 if !matches!(kind, "ntfs" | "ext2" | "ext3" | "ext4") {
@@ -252,9 +256,11 @@ impl Disk {
                 _ => Err(Why::NotMendable),
             },
             Change::Discard { .. } => match &part.holds {
-                Holds::Swap { asleep: true } => Ok(()),
-                // The server looks whether a Windows is.
-                Holds::Filesystem { kind, .. } if kind == "ntfs" => Ok(()),
+                holds if holds.is_asleep() => Ok(()),
+                // The server looks again where the listing couldn't tell.
+                Holds::Filesystem {
+                    kind, asleep: None, ..
+                } if kind == "ntfs" => Ok(()),
                 _ => Err(Why::NotAsleep),
             },
             _ => self.fits(change, part.length),
@@ -340,6 +346,8 @@ pub enum Why {
     TooLong,
     /// A system is asleep on the disk.
     Asleep,
+    /// A Windows can be asleep on the disk. The server can't tell, as without the tool for it.
+    Unsure,
     /// No system is asleep on that part.
     NotAsleep,
     /// Windows has to start and check the filesystem first.
@@ -386,6 +394,8 @@ pub enum Why {
     Tool(String),
     /// The server can't tell which disks it has, and why.
     Unlisted(String),
+    /// The name is another change's. The application gives each a new one.
+    OtherChange,
     /// Only a part can have a filesystem put on it. A disk that is formatted has an empty table.
     OnlyPart,
 }
@@ -417,6 +427,9 @@ impl fmt::Display for Why {
             Self::Asleep => f.write_str(
                 "a system is asleep on the disk, and has to be started or have its sleep discarded",
             ),
+            Self::Unsure => {
+                f.write_str("the other computer can't tell whether a Windows is asleep on the disk")
+            }
             Self::NotAsleep => f.write_str("no system is asleep there"),
             Self::Unchecked => f.write_str("Windows has to start and check it first"),
             Self::NotResizable => f.write_str("what is on it can't be resized"),
@@ -445,6 +458,7 @@ impl fmt::Display for Why {
             Self::Missized => f.write_str("the disk image is divided for sectors of another size"),
             Self::Missing(tool) => write!(f, "the other computer has no {tool}"),
             Self::Tool(said) => f.write_str(said),
+            Self::OtherChange => f.write_str("the name is another change's"),
             Self::OnlyPart => f.write_str("only a part can have a filesystem put on it"),
             Self::Unlisted(why) => {
                 write!(f, "the other computer can't tell which disks it has: {why}")
@@ -502,6 +516,14 @@ impl Fields<'_> {
     pub(crate) fn number(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.bytes()?.try_into().ok()?))
     }
+
+    fn number_or_none(&mut self) -> Option<Option<u64>> {
+        let bytes = self.bytes()?;
+        if bytes.is_empty() {
+            return Some(None);
+        }
+        Some(Some(u64::from_le_bytes(bytes.try_into().ok()?)))
+    }
 }
 
 pub(crate) fn field(into: &mut Vec<u8>, bytes: &[u8]) {
@@ -511,6 +533,14 @@ pub(crate) fn field(into: &mut Vec<u8>, bytes: &[u8]) {
 
 pub(crate) fn number(into: &mut Vec<u8>, number: u64) {
     field(into, &number.to_le_bytes());
+}
+
+/// No number is taken for none. A change to part 0, which there isn't, would otherwise be one to the whole disk.
+fn number_or_none(into: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        Some(value) => number(into, value),
+        None => field(into, &[]),
+    }
 }
 
 impl Format {
@@ -558,8 +588,6 @@ impl Change {
 
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut to = Vec::new();
-        // The whole disk is no part's number.
-        let of = |part: &Option<u64>| part.unwrap_or_default();
         match self {
             Self::Make {
                 start,
@@ -590,9 +618,9 @@ impl Change {
                 format,
                 name,
             } => {
-                [4, of(part), Format::code(*format)]
-                    .into_iter()
-                    .for_each(|value| number(&mut to, value));
+                number(&mut to, 4);
+                number_or_none(&mut to, *part);
+                number(&mut to, Format::code(*format));
                 field(&mut to, name.as_bytes());
             }
             Self::Image {
@@ -600,9 +628,9 @@ impl Change {
                 length,
                 mark,
             } => {
-                [5, of(part), length.map_or(0, |length| length + 1)]
-                    .into_iter()
-                    .for_each(|value| number(&mut to, value));
+                number(&mut to, 5);
+                number_or_none(&mut to, *part);
+                number_or_none(&mut to, *length);
                 field(&mut to, mark);
             }
             Self::Mend { number: part } => {
@@ -621,7 +649,6 @@ impl Change {
 
     pub(crate) fn from_bytes(from: &[u8]) -> Option<Self> {
         let mut from = Fields(from);
-        let of = |part: u64| Some(part).filter(|&part| part > 0);
         let change = match from.number()? {
             1 => Self::Make {
                 start: from.number()?,
@@ -637,13 +664,13 @@ impl Change {
                 length: from.number()?,
             },
             4 => Self::Format {
-                number: of(from.number()?),
+                number: from.number_or_none()?,
                 format: Format::of(from.number()?)?,
                 name: from.text()?,
             },
             5 => Self::Image {
-                number: of(from.number()?),
-                length: from.number()?.checked_sub(1),
+                number: from.number_or_none()?,
+                length: from.number_or_none()?,
                 mark: from.bytes()?,
             },
             6 => Self::Discard {
@@ -737,6 +764,8 @@ impl Why {
             Self::OddTable => plain(34),
             Self::Unlisted(why) => (35, why.clone(), 0),
             Self::OnlyPart => plain(36),
+            Self::OtherChange => plain(37),
+            Self::Unsure => plain(38),
         }
     }
 
@@ -778,6 +807,8 @@ impl Why {
             34 => Self::OddTable,
             35 => Self::Unlisted(text),
             36 => Self::OnlyPart,
+            37 => Self::OtherChange,
+            38 => Self::Unsure,
             _ => return None,
         })
     }

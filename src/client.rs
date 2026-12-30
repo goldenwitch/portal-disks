@@ -273,6 +273,7 @@ impl Coming {
                 kind: shown(&it.kind),
                 name: shown(&it.name),
                 used: it.counted.then_some(it.used),
+                asleep: it.told.then_some(it.asleep),
             },
             Said::Swap(it) => Holds::Swap { asleep: it.asleep },
             Said::Encrypted(it) => Holds::Encrypted(shown(&it.kind)),

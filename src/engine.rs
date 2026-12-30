@@ -21,7 +21,7 @@ pub(crate) const STRETCH: u64 = 16 * MIB;
 pub(crate) const NOTE: &[u8; 32] = b"Portal Disks: changed in part.\r\n";
 
 /// A disk to change.
-pub(crate) trait Device: Bytes + Send + Sync {
+pub(crate) trait Device: Bytes {
     fn write_at(&self, bytes: &[u8], at: u64) -> io::Result<()>;
     /// Has the disk keep all that was written, past its own memory.
     fn keep(&self) -> io::Result<()>;

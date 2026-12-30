@@ -20,8 +20,8 @@ that connect computers for their own reasons, such as [Portal Rescue](https://gi
 ## Develop it
 
 You need the current stable Rust. On Linux the tests also need `dosfstools`, `e2fsprogs`, `fdisk`, `fuse3`, `gdisk`,
-`ntfs-3g` and `util-linux`, and to be allowed to use FUSE. One needs root and a loop device: `cargo test --lib --
---ignored`.
+`ntfs-3g` and `util-linux`, and to be allowed to use FUSE. One needs root, and a disk that the kernel makes in memory:
+`sudo modprobe scsi_debug dev_size_mb=200`, and then `cargo test --lib -- --ignored`.
 
 ```sh
 cargo fmt --all -- --check
