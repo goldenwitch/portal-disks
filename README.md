@@ -13,12 +13,19 @@ reasons of their own, such as rescuing a computer that won't start.
 
 - **[See the disks](docs/see-the-disks.md):** the partitions of each disk, what is on each partition, how much of the
   disk is in no partition, and what is using the disk.
-- **[Change the disks](docs/change-the-disks.md):** make, delete and format partitions, resize partitions that hold NTFS
-  or ext, give a disk an empty partition table, and write a disk image. A change that was cut off can be finished, and
-  some kinds of change can be reversed instead.
+- **[Change the disks](docs/change-the-disks.md):** make, delete and format partitions, resize partitions, give a disk
+  an empty partition table, and write a disk image. A change that was cut off can be finished, and some kinds of change
+  can be reversed instead.
 
-The computer with the disks runs Linux, and the part of the application on that computer runs as root. The computer that
-asks for the changes runs Linux or Windows.
+| | Linux | Windows |
+| --- | --- | --- |
+| Share its disks | ✓, as root | |
+| See and change the disks of the other computer | ✓ | ✓ |
+
+| | NTFS | ext4 | ext2 and ext3 | FAT |
+| --- | --- | --- | --- | --- |
+| Format a partition | ✓ | ✓ | | ✓ |
+| Resize a partition | ✓ | ✓ | ✓ | |
 
 Whoever is at the computer that asks can change every disk that isn't in use on the computer with the disks, except the
 disks and partitions that the application [protects](docs/change-the-disks.md#set-up-the-server). Deleting a partition,
