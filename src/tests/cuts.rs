@@ -209,7 +209,7 @@ impl Places {
     }
 }
 
-fn step(old: &[u8], new: &[u8], noted: bool) -> Step {
+fn step(old: &[u8], new: &[u8], noted: bool, first_was_whole: bool) -> Step {
     let piece = |(from, length)| piece(old, new, from, length);
     Step {
         start: noted.then(|| piece((START, MIB))),
@@ -219,6 +219,7 @@ fn step(old: &[u8], new: &[u8], noted: bool) -> Step {
             Vec::new()
         },
         halves: Some(Places::of(noted).halves.map(piece)),
+        first_was_whole,
         marks: vec![piece(Places::of(noted).mark)],
     }
 }
@@ -253,7 +254,8 @@ fn prepared(seed: u64, with_note: bool) -> State {
         disk(&mut chance, places.length),
         disk(&mut chance, places.length),
     );
-    let step = step(&old, &other, with_note);
+    // Some have a table of which only the second half is any good.
+    let step = step(&old, &other, with_note, !seed.is_multiple_of(5));
     let new = wanted(&old, &step, &other);
     let free = &new[places.free()];
     // A change to the table alone has few steps, and more of them are cut off so.
@@ -333,7 +335,8 @@ fn check_prepared(now: &[u8], old: &[u8], new: &[u8], step: &Step, state: Option
         _ => {}
     }
     let half = |of: &[u8]| places.halves.map(|half| same(now, of, half));
-    let (olds, news) = (half(old), half(new));
+    let (mut olds, news) = (half(old), half(new));
+    olds[0] &= step.first_was_whole;
     assert!(
         olds[0] || news[0] || olds[1] || news[1],
         "neither half of the table is whole"
@@ -373,13 +376,14 @@ fn a_change_that_is_prepared_first_is_done_or_as_it_was_wherever_it_is_cut_off()
     assert!(done > 50 && not > 50, "{done} {not}");
 }
 
-/// Goes through a disk image that is written over a disk, cut off over and over, and gives how it ended.
-fn erased(seed: u64) -> State {
+/// Goes through a disk image that is written over a disk, or a format, cut off over and over, and gives how it ended.
+fn erased(seed: u64, is_format: bool) -> State {
     let mut chance = Chance(seed);
     let length = 4 * MIB;
     let (old, image) = (disk(&mut chance, length), disk(&mut chance, length));
     // Some are shorter than the disk, and some than the first MiB.
-    let image = &image[..[length, 3 * MIB + 512, 4096][chance.below(3)] as usize];
+    let lengths = [length, 3 * MIB + 512, 4096];
+    let image = &image[..lengths[if is_format { 0 } else { chance.below(3) }] as usize];
     let stretch = 700 * 1024;
     let clear = [(length - 4096, 4096)];
     let left = chance.below(40);
@@ -394,6 +398,16 @@ fn erased(seed: u64) -> State {
     let cut = Cut(Arc::new(Mutex::new(world)));
     let start = &image[..image.len().min(MIB as usize)];
     let go_on = |mut erasing: Erasing, safe: u64| {
+        if is_format {
+            // A tool writes as it likes, and keeps nothing.
+            erasing.allow(length)?;
+            for (n, bytes) in image.chunks(MIB as usize).enumerate().skip(1) {
+                cut.write_at(bytes, n as u64 * MIB)
+                    .map_err(|error| Stopped::Disk { error, at: 0 })?;
+            }
+            erasing.end(start)?;
+            return tell(&cut, NAME, &Record::Done(Vec::new()));
+        }
         for bytes in image[safe as usize..].chunks(stretch) {
             erasing.stretch(bytes)?;
         }
@@ -480,7 +494,7 @@ fn check_erased(now: &[u8], old: &[u8], image: &[u8], state: Option<&State>) {
 fn a_disk_image_goes_on_until_all_of_it_is_there_wherever_it_is_cut_off() {
     let (mut done, mut not) = (0, 0);
     for seed in 0..150 {
-        match erased(seed) {
+        match erased(seed, seed % 3 == 0) {
             State::Done { .. } => done += 1,
             _ => not += 1,
         }
@@ -493,7 +507,7 @@ fn a_disk_image_goes_on_until_all_of_it_is_there_wherever_it_is_cut_off() {
 fn what_something_else_wrote_since_is_not_written_over() {
     let mut chance = Chance(1);
     let (old, other) = (disk(&mut chance, 4 * MIB), disk(&mut chance, 4 * MIB));
-    let step = step(&old, &other, true);
+    let step = step(&old, &other, true, true);
     let on = |change: &dyn Fn(&mut Vec<u8>)| {
         let mut kept = old.clone();
         change(&mut kept);
@@ -578,5 +592,90 @@ fn a_disk_that_does_not_keep_what_it_was_given_is_found_out() {
             cut.world().records.iter().any(is_belongs),
             differs.is_none()
         );
+        // It is gone on with from the stretch that differs, and is then right.
+        if let Some(differs) = differs {
+            cut.world().lies = None;
+            let Some(State::Erasing { far, .. }) = cut.state() else {
+                panic!("it is erased")
+            };
+            let safe = far.safe;
+            assert_eq!(safe, differs - MIB);
+            let again = Erasing::again(&cut, &cut, NAME, (MIB, 3 * MIB), far, &[]);
+            let mut again = again.expect("read").expect("begun");
+            for stretch in image[safe as usize..].chunks(3 << 19) {
+                again.stretch(stretch).expect("written");
+            }
+            again.end(&image[..MIB as usize]).expect("the same");
+            assert!(cut.world().kept[MIB as usize..] == image);
+        }
+    }
+}
+
+#[test]
+fn a_last_step_that_leaves_the_table_as_it_was_is_complete_once_all_else_is_there() {
+    let mut chance = Chance(5);
+    let (old, other) = (disk(&mut chance, 4 * MIB), disk(&mut chance, 4 * MIB));
+    let mut step = step(&old, &other, true, true);
+    for half in step.halves.iter_mut().flatten() {
+        half.new = half.old.clone();
+    }
+    let on = |kept: Vec<u8>| {
+        let world = World {
+            lies: None,
+            kept,
+            since: Vec::new(),
+            records: Vec::new(),
+            left: 0,
+            chance: Chance(1),
+        };
+        step.is_complete(&Cut(Arc::new(Mutex::new(world))), NAME)
+    };
+    assert!(!on(old.clone()));
+    let mut new = wanted(&old, &step, &other);
+    assert!(on(new.clone()));
+    // One of its other blocks isn't there.
+    new[BLOCKS[1].0 as usize] ^= 1;
+    assert!(!on(new));
+}
+
+#[test]
+fn a_change_is_shown_by_the_half_of_the_table_that_a_system_goes_by() {
+    let mut chance = Chance(7);
+    let length = TABLE_ALONE.length;
+    let (old, other) = (disk(&mut chance, length), disk(&mut chance, length));
+    // What the first half has now, whether it was whole before, whether the second has the new, and whether the change is shown.
+    for (first, was_whole, second_is_new, is_shown) in [
+        ("old", true, false, false),
+        ("old", true, true, false),
+        ("old", false, false, false),
+        ("old", false, true, true),
+        ("torn", true, false, false),
+        ("torn", true, true, true),
+        ("new", true, false, true),
+        ("new", false, false, true),
+    ] {
+        let step = step(&old, &other, false, was_whole);
+        let [one, two] = step.halves.as_ref().expect("a table");
+        let mut kept = old.clone();
+        let mut put =
+            |at: u64, bytes: &[u8]| kept[at as usize..][..bytes.len()].copy_from_slice(bytes);
+        match first {
+            "torn" => put(one.at, &one.new[..SECTOR]),
+            "new" => put(one.at, &one.new),
+            _ => {}
+        }
+        if second_is_new {
+            put(two.at, &two.new);
+        }
+        let world = World {
+            lies: None,
+            kept,
+            since: Vec::new(),
+            records: Vec::new(),
+            left: 0,
+            chance: Chance(1),
+        };
+        let shown = step.is_shown(&Cut(Arc::new(Mutex::new(world))));
+        assert_eq!(shown, is_shown, "{first} {was_whole} {second_is_new}");
     }
 }

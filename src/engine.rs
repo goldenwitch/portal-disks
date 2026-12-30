@@ -21,7 +21,7 @@ pub(crate) const STRETCH: u64 = 16 * MIB;
 pub(crate) const NOTE: &[u8; 32] = b"Portal Disks: changed in part.\r\n";
 
 /// A disk to change.
-pub(crate) trait Device: Bytes + Send + Sync {
+pub(crate) trait Device: Bytes {
     fn write_at(&self, bytes: &[u8], at: u64) -> io::Result<()>;
     /// Has the disk keep all that was written, past its own memory.
     fn keep(&self) -> io::Result<()>;
@@ -49,6 +49,8 @@ pub(crate) struct Step {
     pub(crate) others: Vec<Piece>,
     /// The two halves of the table, if it changes.
     pub(crate) halves: Option<[Piece; 2]>,
+    /// Whether the first half was whole before the change. One that wasn't doesn't count as it was.
+    pub(crate) first_was_whole: bool,
     /// What marks something that was there. With no note, it is written after the table.
     pub(crate) marks: Vec<Piece>,
 }
@@ -163,10 +165,15 @@ impl Piece {
         disk.write_at(self.way(way), self.at).map_err(at(self.at))
     }
 
-    /// Whether what is on the disk is all the old or all the new. One that can't be read isn't.
-    fn is_whole(&self, disk: &dyn Device) -> bool {
-        let mut now = vec![0; self.new.len()];
-        disk.read_at(&mut now, self.at).is_ok() && (now == self.old || now == self.new)
+    /// Whether the disk has all of `bytes` in its place. One that can't be read doesn't.
+    fn has(&self, disk: &dyn Device, bytes: &[u8]) -> bool {
+        let mut now = vec![0; bytes.len()];
+        disk.read_at(&mut now, self.at).is_ok() && now == bytes
+    }
+
+    /// Whether the disk has the new, where that isn't the same as the old.
+    fn is_written(&self, disk: &dyn Device) -> bool {
+        self.old != self.new && self.has(disk, &self.new)
     }
 
     /// Finds a sector that is neither the old, the new nor `also`.
@@ -199,6 +206,35 @@ impl Step {
             .chain(self.halves.iter().flatten())
     }
 
+    /// Whether the half of the table that a system goes by has the change, so that someone can have used what it made. That is the first,
+    /// unless it isn't whole.
+    pub(crate) fn is_shown(&self, disk: &dyn Device) -> bool {
+        self.halves.as_ref().is_some_and(|[first, second]| {
+            let is_as_it_was = self.first_was_whole && first.has(disk, &first.old);
+            first.is_written(disk) || !is_as_it_was && second.is_written(disk)
+        })
+    }
+
+    /// Whether all of it was written, and only the journal doesn't know. What it changed can have been used since.
+    pub(crate) fn is_complete(&self, disk: &dyn Device, name: Name) -> bool {
+        let Some(start) = &self.start else {
+            return self.pieces().all(|piece| piece.has(disk, &piece.new));
+        };
+        let mut first = [0; SECTOR];
+        // What belongs in the note's place comes after all else, and its first sector last.
+        disk.read_at(&mut first, start.at).is_ok()
+            && noted(&first) != Some(name)
+            && match &self.halves {
+                Some(halves) if halves.iter().all(|half| half.old != half.new) => {
+                    halves.iter().all(|half| half.is_written(disk))
+                }
+                _ => self
+                    .pieces()
+                    .chain([start])
+                    .all(|piece| piece.has(disk, &piece.new)),
+            }
+    }
+
     /// Checks that nothing else wrote where this writes.
     pub(crate) fn undisturbed(&self, disk: &dyn Device, name: Name) -> Result<(), Stopped> {
         self.pieces()
@@ -224,7 +260,9 @@ impl Step {
             .try_for_each(|piece| piece.write(disk, way))?;
         if let Some([first, second]) = &self.halves {
             // One that isn't whole goes first, or there could be a time at which neither is.
-            let order = if first.is_whole(disk) {
+            let is_whole =
+                first.has(disk, &first.new) || self.first_was_whole && first.has(disk, &first.old);
+            let order = if is_whole {
                 [second, first]
             } else {
                 [first, second]
@@ -419,9 +457,23 @@ impl<'a> Erasing<'a> {
         Ok(())
     }
 
+    /// Has the journal know that the disk has the image only as far as the stretch that starts at `from`. It is gone on with from there.
+    fn forget_from(&self, from: u64) -> Result<(), Stopped> {
+        let before = self.far.stretches.iter().find(|(end, _)| *end == from);
+        let digest = before.map_or_else(|| Sha256::digest([]).into(), |(_, digest)| *digest);
+        tell(self.journal, self.name, &Record::Safe(from, digest))
+    }
+
     /// Ends it: checks what was written, and writes what belongs in the note's place.
     pub(crate) fn end(self, start: &[u8]) -> Result<(), Stopped> {
-        self.read_back(start)?;
+        // What a tool wrote isn't kept yet.
+        self.disk.keep().map_err(at(self.from))?;
+        if let Err(stopped) = self.read_back(start) {
+            if let Stopped::Differs { at } = stopped {
+                self.forget_from(at - self.from)?;
+            }
+            return Err(stopped);
+        }
         // Past the end of a short disk image is what was there, which the note took the place of. It has no use now.
         let mut belongs = start.to_vec();
         belongs.resize(held(self.length) as usize, 0);
@@ -525,6 +577,7 @@ impl Record {
                     step.halves.as_ref().map_or(&[][..], |halves| halves).iter(),
                 );
                 pieces(&mut to, step.marks.iter());
+                number(&mut to, step.first_was_whole.into());
             }
             Self::Erasing {
                 asked,
@@ -585,6 +638,7 @@ impl Record {
                     others,
                     halves,
                     marks: fields.pieces()?,
+                    first_was_whole: fields.number()? == 1,
                 })
             }
             3 => Self::Erasing {
@@ -644,10 +698,9 @@ impl State {
             state = Some(match (state, record) {
                 // Once it is over, it stays so. One that comes late, from a session that was lost, changes nothing.
                 (Some(over @ (Self::Done { .. } | Self::NotDone { .. })), _) => over,
-                // The first one can have been added twice, if the journal's answer was lost.
-                (None | Some(Self::Begun { .. }), Record::Begun(asked)) => Self::Begun { asked },
+                (None, Record::Begun(asked)) => Self::Begun { asked },
                 (
-                    None | Some(Self::Erasing { .. }),
+                    None,
                     Record::Erasing {
                         asked,
                         from,
@@ -660,6 +713,8 @@ impl State {
                     far: Far::default(),
                     belongs: None,
                 },
+                // The first one can be there twice, if the journal's answer was lost, and the second can come late.
+                (Some(state), Record::Begun(_) | Record::Erasing { .. }) => state,
                 (Some(Self::Begun { asked } | Self::Ready { asked, .. }), Record::Ready(step)) => {
                     Self::Ready { asked, step }
                 }

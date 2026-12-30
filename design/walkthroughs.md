@@ -110,10 +110,9 @@ smaller than its part, as after a disk image, a resize to the size that the part
 3. The person chooses to finish it, to reverse it where that can be, or to forget it.
 
 - **It was still being prepared:** the change is *not done*, and the person can ask for it again.
-- **It was a disk image:** to finish it, the application gives the same one, from the place that the server names. If
-  the application can't tell that it is the same, as by a file's etag, it gives it from the start, and the server
-  compares that part with the digests in place of writing it. If it is another, the person can write that one from the
-  start.
+- **It was a disk image:** to finish it, the application gives the same one again. What the disk has already is
+  compared and not sent. If it is another one, nothing is written, and the person is told that they need the same one
+  or have to begin again.
 - **The disk isn't there:** the change stays in the journal until the disk is back, or the person forgets it.
 - **The journal is lost, or is another client's:** the note still shows in the listing that something was cut off
   there. The person can wait for the journal, or erase what has the note.

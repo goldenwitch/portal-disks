@@ -25,6 +25,7 @@ fn named(kind: &str, name: &str, used: Option<u64>) -> Holds {
         kind: kind.to_owned(),
         name: name.to_owned(),
         used,
+        asleep: (!matches!(kind, "ntfs" | "btrfs" | "xfs")).then_some(false),
     }
 }
 
@@ -195,7 +196,7 @@ fn a_fat_filesystem_is_called_as_its_root_folder_says() {
 #[test]
 fn an_ext_filesystem_is_told_by_what_it_can_do() {
     let ext = |compatible: u8, incompatible: u8, read_only: u8| {
-        let ext: [(usize, &[u8]); 7] = [
+        let ext: [(usize, &[u8]); 8] = [
             (1024 + 56, &[0x53, 0xEF]),
             (1024 + 92, &[compatible]),
             (1024 + 96, &[incompatible]),
@@ -204,6 +205,8 @@ fn an_ext_filesystem_is_told_by_what_it_can_do() {
             (1024 + 4, &[100]),
             (1024 + 12, &[40]),
             (1024 + 24, &[2]),
+            // It was closed properly.
+            (1024 + 58, &[1]),
         ];
         let high: [(usize, &[u8]); 1] = [(1024 + 336, &[1])];
         found(&[&ext[..], &high].concat())
@@ -213,7 +216,13 @@ fn an_ext_filesystem_is_told_by_what_it_can_do() {
     assert_eq!(ext(0x04, 0x12, 0x07), named("ext3", "", small));
     assert_eq!(ext(0x04, 0x42, 0), named("ext4", "", small));
     // It is mounted, or wasn't closed properly, and the count can be an old one.
-    assert_eq!(ext(0x04, 0x46, 0), named("ext4", "", None));
+    let unclosed = |used| Holds::Filesystem {
+        kind: "ext4".to_owned(),
+        name: String::new(),
+        used,
+        asleep: None,
+    };
+    assert_eq!(ext(0x04, 0x46, 0), unclosed(None));
     assert_eq!(ext(0x04, 0x02, 0x08), named("ext4", "", small));
     assert_eq!(
         ext(0x04, 0xC2, 0),
@@ -223,14 +232,21 @@ fn an_ext_filesystem_is_told_by_what_it_can_do() {
 
 #[test]
 fn numbers_that_make_no_sense_are_not_counted() {
-    let fewer: [(usize, &[u8]); 2] = [(1080, &[0x53, 0xEF]), (1024 + 12, &[40])];
+    let closed: (usize, &[u8]) = (1082, &[1]);
+    let fewer: [(usize, &[u8]); 3] = [(1080, &[0x53, 0xEF]), (1024 + 12, &[40]), closed];
     assert_eq!(found(&fewer), named("ext2", "", None));
-    let blocks: [(usize, &[u8]); 3] = [
+    let blocks: [(usize, &[u8]); 4] = [
+        closed,
         (1080, &[0x53, 0xEF]),
         (1024 + 4, &[0xFF; 4]),
         (1024 + 24, &[60]),
     ];
     assert_eq!(found(&blocks), named("ext2", "", None));
+    // One that doesn't say that it was closed can be in use by a system that sleeps.
+    let Holds::Filesystem { asleep, .. } = found(&fewer[..2]) else {
+        panic!("it is a filesystem")
+    };
+    assert_eq!(asleep, None);
 }
 
 #[test]
@@ -544,4 +560,21 @@ fn a_new_id_says_that_it_is_random() {
         // The version is in the high half of a number that is written with its low byte first.
         assert_eq!((id[7] >> 4, id[8] >> 6), (4, 2), "{id:?}");
     }
+}
+
+#[test]
+fn a_part_that_has_any_of_the_table_is_not_apart_from_it() {
+    use crate::edit::Gpt;
+    use crate::table::is_apart;
+    let mut disk = Held::of(vec![0; 4 * MIB as usize]);
+    let mut table = Gpt::empty(512);
+    table.make(MIB, MIB, false, "").expect("made");
+    for half in table.halves(&disk).expect("read").expect("fits") {
+        disk.bytes[half.at as usize..][..half.new.len()].copy_from_slice(&half.new);
+    }
+    let is_apart = |start: u64, length: u64| is_apart(&disk, 512, (start, length)).expect("read");
+    let second = 4 * MIB - 33 * 512;
+    assert!(is_apart(MIB, MIB) && is_apart(34 * 512, second - 34 * 512));
+    assert!(!is_apart(0, 512) && !is_apart(33 * 512, MIB) && !is_apart(MIB, 3 * MIB));
+    assert!(!is_apart(MIB, second + 512 - MIB) && !is_apart(4 * MIB - 512, 512));
 }

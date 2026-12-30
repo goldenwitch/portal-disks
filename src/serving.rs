@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 //! The server's side of changes, and of a journal that the client has.
 
+use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,7 +32,7 @@ pub(crate) struct Kinds {
     pub(crate) erase: erase::Server<()>,
     pub(crate) image: image::Server<Taking>,
     pub(crate) keep: keep::Server<Arc<[u8]>>,
-    pub(crate) range: range::Server<()>,
+    pub(crate) range: range::Server<Ranging>,
     pub(crate) recall: recall::Server<()>,
     pub(crate) settle: settle::Server<()>,
     pub(crate) which: which::Server<()>,
@@ -44,7 +45,7 @@ fn why(why: &Why) -> (u64, String, u64) {
 
 pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
     let (changing, telling, taking) = (changer.clone(), changer.clone(), changer.clone());
-    let (ranging, settling) = (changer.clone(), changer.clone());
+    let (ranger, settling) = (changer.clone(), changer.clone());
     Kinds {
         change: change::Server::new(change::ServerSources {
             context: |_| (),
@@ -61,18 +62,16 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
         image: image::Server::new(image::ServerSources {
             context: move |asked: &disks::Image| {
                 let work = taking.work(Name(asked.name));
-                let feed = work
-                    .as_ref()
-                    .map(|work| work.new_feed())
-                    .unwrap_or_default();
                 Taking {
-                    work,
-                    feed,
+                    work: work.filter(|work| work.is_first_fed()),
                     next: AtomicU64::new(asked.from),
                     all: AtomicBool::new(false),
                 }
             },
-            sent: |_, _| stock::once(async { image::Sent::Enough }),
+            sent: |taking: Arc<Taking>, _| {
+                let enough = taking.work.as_ref().map(|_| image::Sent::Enough);
+                Later::of(move || enough.into_iter().collect())
+            },
         })
         .on_bytes_returning_credit(|taking, said| async move {
             let at = taking
@@ -83,12 +82,16 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
         .on_all(|taking, _| async move {
             taking.all.store(true, Ordering::Relaxed);
             taking
-                .feed(Fed::All(taking.feed, taking.next.load(Ordering::Relaxed)))
+                .feed(Fed::All(taking.next.load(Ordering::Relaxed)))
                 .await;
+        })
+        .on_other(|taking, _| async move {
+            taking.all.store(true, Ordering::Relaxed);
+            taking.feed(Fed::Other).await;
         })
         .on_end(|taking, _| async move {
             if !taking.all.load(Ordering::Relaxed) {
-                taking.feed(Fed::Gone(taking.feed)).await;
+                taking.feed(Fed::Gone).await;
             }
         })
         .in_order(),
@@ -105,14 +108,19 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
             },
         }),
         range: range::Server::new(range::ServerSources {
-            context: |_| (),
-            ranging: move |_, asked: disks::Range| {
-                let changer = ranging.clone();
+            context: |asked: &disks::Range| {
+                let resize = Change::Resize {
+                    number: asked.number,
+                    length: 0,
+                };
+                let target = Target::from_bytes(&asked.target);
+                Ranging(target.map(|target| Arc::new(Work::new(target, resize))))
+            },
+            ranging: move |ranging: Arc<Ranging>, _| {
+                let changer = ranger.clone();
                 Later::of(move || {
-                    let target = Target::from_bytes(&asked.target);
-                    let went = target
-                        .ok_or(Why::Changed)
-                        .and_then(|target| changer.range(&target, asked.number));
+                    let went = ranging.0.as_ref().ok_or(Why::Changed);
+                    let went = went.and_then(|work| changer.range(work));
                     vec![match went {
                         Ok((least, most)) => disks::Between { least, most }.into(),
                         Err(not) => {
@@ -122,6 +130,12 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
                     }]
                 })
             },
+        })
+        // No one waits for it any more, and it has the part for itself.
+        .on_end(|ranging, _| async move {
+            if let Some(work) = &ranging.0 {
+                work.stop();
+            }
         }),
         recall: recall::Server::new(),
         settle: settle::Server::new(settle::ServerSources {
@@ -132,6 +146,7 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
                     let went = match from {
                         settle::SettlingFrom::Stop(asked) => changer
                             .work(Name(asked.name))
+                            .filter(|work| work.outcome.borrow().is_none())
                             .map(|work| work.stop())
                             .ok_or(Why::NoPart),
                         settle::SettlingFrom::Forget(asked) => changer.forget(Name(asked.name)),
@@ -150,12 +165,16 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
     }
 }
 
+/// A range that is worked out, as for a resize; none if it is of no disk.
+pub struct Ranging(pub(crate) Option<Arc<Work>>);
+
 /// Takes in a disk image, for a change that wants it.
 pub struct Taking {
+    /// None if someone else gives it already.
     work: Option<Arc<Work>>,
-    /// Its number among the feeds of that change, and where the next byte belongs.
-    feed: u64,
+    /// Where the next byte belongs.
     next: AtomicU64,
+    /// Whether nothing more comes.
     all: AtomicBool,
 }
 
@@ -269,7 +288,9 @@ struct Reporter {
     work: Option<Arc<Work>>,
     /// What was told last.
     far: (u64, u64),
-    wanted: Option<u64>,
+    /// What is there of a disk image, as far as it isn't told yet, once the rest is wanted.
+    there: Option<VecDeque<(u64, [u8; 32])>>,
+    has_wanted: bool,
 }
 
 impl Reporter {
@@ -279,9 +300,17 @@ impl Reporter {
             asked: Some(from),
             work: None,
             far: (0, 0),
-            wanted: None,
+            there: None,
+            has_wanted: false,
         }
     }
+}
+
+/// The next stretches, as many as a message has room for, as `disks.contract` lays them out.
+pub(crate) fn packed(there: &mut VecDeque<(u64, [u8; 32])>) -> Vec<u8> {
+    let some = there.drain(..there.len().min(PIECE / 40));
+    let each = some.map(|(end, digest)| [&end.to_le_bytes()[..], &digest].concat());
+    each.flatten().collect()
 }
 
 fn find(changer: &Arc<Changer>, asked: change::ChangingFrom) -> ByName {
@@ -293,9 +322,10 @@ fn find(changer: &Arc<Changer>, asked: change::ChangingFrom) -> ByName {
                 Change::from_bytes(&asked.change),
             );
             match target.zip(change) {
-                Some((target, change)) => {
-                    ByName::Work(changer.begin(Name(asked.name), target, change))
-                }
+                Some((target, change)) => match changer.begin(Name(asked.name), target, change) {
+                    Ok(work) => ByName::Work(work),
+                    Err(why) => ByName::Over(Outcome::NotDone(why)),
+                },
                 None => ByName::Over(Outcome::NotDone(Why::Changed)),
             }
         }
@@ -305,7 +335,7 @@ fn find(changer: &Arc<Changer>, asked: change::ChangingFrom) -> ByName {
             } else {
                 Way::Reverse
             };
-            match changer.go_on(Name(asked.name), way, asked.check) {
+            match changer.go_on(Name(asked.name), way) {
                 Ok(work) => ByName::Work(work),
                 Err(_) => changer.known(Name(asked.name)),
             }
@@ -329,11 +359,23 @@ impl Source<change::Changing> for Reporter {
             let work = self.work.clone().ok_or_else(Failed::default)?;
             let (mut outcome, mut wants) = (work.outcome.subscribe(), work.wants.subscribe());
             loop {
-                let wanted = *wants.borrow_and_update();
-                if wanted.is_some() && self.wanted.is_none() {
-                    self.wanted = wanted;
-                    // Some can have come since, by a feed of an earlier session.
-                    return Ok(disks::Wants { from: work.next() }.into());
+                if self.there.is_none()
+                    && let Some(there) = wants.borrow_and_update().clone()
+                {
+                    self.there = Some(there.iter().copied().collect());
+                }
+                // Someone else can give it already.
+                if let Some(there) = self
+                    .there
+                    .as_mut()
+                    .filter(|_| !self.has_wanted && !work.is_fed())
+                {
+                    let stretches = packed(there);
+                    if !stretches.is_empty() {
+                        return Ok(disks::Has { stretches }.into());
+                    }
+                    self.has_wanted = true;
+                    return Ok(change::Changing::Wants);
                 }
                 if let Some(over) = outcome.borrow_and_update().clone() {
                     return Ok(ended(over));

@@ -12,7 +12,7 @@ use crate::Format;
 use crate::bytes::Bytes;
 use crate::engine::{Device, Piece};
 use crate::linux::Opened;
-use crate::tools::{Refused, by_blocks, first_cluster, run};
+use crate::tools::{Refused, by_blocks, cluster, first_cluster, run};
 use crate::view::{InUse, View};
 
 static NEVER: AtomicBool = AtomicBool::new(false);
@@ -446,4 +446,42 @@ fn a_tool_can_cut_the_file_to_the_size_it_wants() {
     assert_eq!(sizes(), "2097152 4096");
     run("truncate", &["-s", "8192"], &view.file(), &NEVER).expect("cut");
     assert_eq!(sizes(), "8192 16");
+}
+
+#[test]
+fn the_size_of_a_cluster_is_read_from_the_filesystem() {
+    let size = |name: &[u8; 4], sector: u16, sectors: u8| {
+        let file = tempfile::NamedTempFile::new().expect("a file");
+        let mut start = [0; 4096];
+        start[3..7].copy_from_slice(name);
+        start[11..13].copy_from_slice(&sector.to_le_bytes());
+        start[13] = sectors;
+        std::fs::write(file.path(), start).expect("written");
+        cluster(file.path()).ok()
+    };
+    assert_eq!(size(b"NTFS", 512, 8), Some(4096));
+    assert_eq!(size(b"NTFS", 512, 128), Some(65536));
+    // Above that, it is a power of two.
+    assert_eq!(size(b"NTFS", 512, 244), Some(2 * MIB));
+    for (name, sector, sectors) in [
+        (b"NTFX", 512, 8),
+        (b"NTFS", 512, 3),
+        (b"NTFS", 128, 1),
+        (b"NTFS", 512, 243),
+        (b"NTFS", 0, 8),
+    ] {
+        assert_eq!(size(name, sector, sectors), None, "{sector} {sectors}");
+    }
+}
+
+#[test]
+fn a_disk_that_is_only_looked_at_can_be_read_and_not_written() {
+    let disk = Disk::new(1);
+    let looked = crate::server::ReadOnly(disk.disk.clone());
+    assert_eq!(looked.length(), MIB);
+    let mut bytes = [0; 4];
+    looked.read_back(&mut bytes, 512).expect("read");
+    assert_eq!(bytes, [0xA5; 4]);
+    looked.write_at(&[1; 512], 0).expect_err("only looked at");
+    assert!(disk.bytes().iter().all(|&byte| byte == 0xA5));
 }

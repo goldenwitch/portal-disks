@@ -73,6 +73,9 @@ impl Computer for Made {
         Err(io::Error::other("it is only looked at"))
     }
 
+    fn has(&self, _: &str, _: &std::path::Path) -> bool {
+        false
+    }
     fn claim(&self, _: &str, _: Option<u64>) -> io::Result<Box<dyn Send>> {
         Err(io::Error::other("it is only looked at"))
     }
@@ -298,6 +301,8 @@ async fn what_changes_how_text_is_shown_is_taken_out() {
             name: "\u{2066}x".to_owned(),
             counted: false,
             used: 9,
+            told: false,
+            asleep: false,
         }
         .into(),
         Says::Swapping,
@@ -371,6 +376,7 @@ async fn what_changes_how_text_is_shown_is_taken_out() {
         kind: "nt\u{fffd}fs".to_owned(),
         name: "\u{fffd}x".to_owned(),
         used: None,
+        asleep: None,
     };
     assert_eq!(one.holds, kept);
     let replaced = || "\u{fffd}".to_owned();
@@ -594,6 +600,8 @@ async fn all_text_counts() {
                 name: name(),
                 counted: false,
                 used: 0,
+                told: false,
+                asleep: false,
             }
             .into(),
             288,
@@ -657,15 +665,13 @@ async fn a_listing_that_is_dropped_makes_room_for_another() {
         listing: |_, _| stock::once(std::future::pending::<list::Listing>()),
     }));
     let (client, _serving, _) = joined(bindings).await;
-    let mut held = Vec::new();
-    for _ in 0..4 {
-        held.push(within(client.list()).await.expect("asked"));
-    }
+    let mut held = within(client.list()).await.expect("asked");
     for _ in 0..8 {
         idle().await;
-        held.remove(0);
-        held.push(within(client.list()).await.expect("asked"));
+        drop(held);
+        held = within(client.list()).await.expect("asked");
     }
+    drop(held);
 }
 
 #[test]
