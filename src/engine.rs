@@ -206,12 +206,13 @@ impl Step {
             .chain(self.halves.iter().flatten())
     }
 
-    /// Whether either half of the table shows the change, so that someone can have used what it made.
+    /// Whether the half of the table that a system goes by has the change, so that someone can have used what it made. That is the first,
+    /// unless it isn't whole.
     pub(crate) fn is_shown(&self, disk: &dyn Device) -> bool {
-        self.halves
-            .iter()
-            .flatten()
-            .any(|half| half.is_written(disk))
+        self.halves.as_ref().is_some_and(|[first, second]| {
+            let is_as_it_was = self.first_was_whole && first.has(disk, &first.old);
+            first.is_written(disk) || !is_as_it_was && second.is_written(disk)
+        })
     }
 
     /// Whether all of it was written, and only the journal doesn't know. What it changed can have been used since.

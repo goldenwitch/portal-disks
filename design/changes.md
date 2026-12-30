@@ -72,7 +72,7 @@ flowchart TB
   that was damaged before the change isn't whole, though it is as it was.
 - **A last step that is found complete is Done,** whichever way the person goes on: only the journal didn't know. What
   it made can have been used since, and to reverse it would take that away. A part that is being made isn't taken back
-  either once one half of the table has it, as the system then sees it. It is finished.
+  either once the half of the table that a system goes by has it. It is finished.
 - **Making a part, deleting one and formatting a disk have no note.** They write the two halves, and then any
   [marks](how-it-works.md#marks-of-what-was-there) that are to be taken out. A filesystem on a part that is made is
   written before the change is Ready, since it is in free space.

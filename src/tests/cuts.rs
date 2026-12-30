@@ -610,3 +610,30 @@ fn a_disk_that_does_not_keep_what_it_was_given_is_found_out() {
         }
     }
 }
+
+#[test]
+fn a_last_step_that_leaves_the_table_as_it_was_is_complete_once_all_else_is_there() {
+    let mut chance = Chance(5);
+    let (old, other) = (disk(&mut chance, 4 * MIB), disk(&mut chance, 4 * MIB));
+    let mut step = step(&old, &other, true, true);
+    for half in step.halves.iter_mut().flatten() {
+        half.new = half.old.clone();
+    }
+    let on = |kept: Vec<u8>| {
+        let world = World {
+            lies: None,
+            kept,
+            since: Vec::new(),
+            records: Vec::new(),
+            left: 0,
+            chance: Chance(1),
+        };
+        step.is_complete(&Cut(Arc::new(Mutex::new(world))), NAME)
+    };
+    assert!(!on(old.clone()));
+    let mut new = wanted(&old, &step, &other);
+    assert!(on(new.clone()));
+    // One of its other blocks isn't there.
+    new[BLOCKS[1].0 as usize] ^= 1;
+    assert!(!on(new));
+}

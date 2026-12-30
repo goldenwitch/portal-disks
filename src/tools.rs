@@ -451,7 +451,7 @@ fn ext_block(file: &Path) -> Result<u64, Refused> {
 }
 
 /// How large the clusters of an NTFS filesystem are.
-fn cluster(file: &Path) -> Result<u64, Refused> {
+pub(crate) fn cluster(file: &Path) -> Result<u64, Refused> {
     let start = start_of(file)?;
     let sectors = match start[13] {
         few @ 0..=128 => u64::from(few),

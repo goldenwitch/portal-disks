@@ -146,6 +146,8 @@ pub(crate) struct Changer {
     settling: Mutex<()>,
     /// Nothing new is begun once the computer is to restart.
     closing: AtomicBool,
+    /// The ranges that are worked out now, each of which has its part for itself.
+    ranges: Mutex<Vec<Arc<Work>>>,
 }
 
 /// How a change that went no further is left.
@@ -343,6 +345,7 @@ impl Changer {
             works: Mutex::default(),
             settling: Mutex::default(),
             closing: AtomicBool::new(false),
+            ranges: Mutex::default(),
         }
     }
 
@@ -537,8 +540,8 @@ impl Changer {
         let cut = |reversible, far: Far| {
             let why = stopped.clone().unwrap_or(Why::Stopped);
             Outcome::CutOff(CutOff {
+                reversible: reversible && why != Why::NotReversible,
                 why,
-                reversible,
                 written: far.safe,
                 most: far.most,
             })
@@ -595,7 +598,12 @@ impl Changer {
                     if let Some(journal) = self.journal() {
                         let _ = tell(&*journal, name, &Record::Stopped(said_why(&why)));
                     }
-                    return Outcome::CutOff(CutOff { why, ..cut });
+                    let reversible = cut.reversible && why != Why::NotReversible;
+                    return Outcome::CutOff(CutOff {
+                        why,
+                        reversible,
+                        ..cut
+                    });
                 }
                 Ok(Some((_, _, outcome))) => return outcome,
                 // It is another journal, or none that can be reached.
@@ -733,7 +741,16 @@ impl Changer {
         if !whole && start.is_none() {
             return Ok(Box::new(()));
         }
-        let claimed = self.computer.claim(&found.name, start);
+        // A range that no one waits for any more lets go of its part in a moment.
+        let claimed = loop {
+            let claimed = self.computer.claim(&found.name, start);
+            let is_held =
+                matches!(&claimed, Err(error) if error.kind() == io::ErrorKind::ResourceBusy);
+            if !is_held || !self.ranges().iter().any(|range| range.is_stopped()) {
+                break claimed;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
         claimed.map_err(|error| match error.kind() {
             io::ErrorKind::ResourceBusy => Why::InUse(crate::Use::Held),
             _ => disk_failed(&error),
@@ -1322,8 +1339,24 @@ impl Changer {
         }
     }
 
+    fn ranges(&self) -> MutexGuard<'_, Vec<Arc<Work>>> {
+        self.ranges.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has `work` known as a range that is worked out, until what this gives is dropped.
+    pub(crate) fn ranging<'a>(&'a self, work: &'a Arc<Work>) -> impl Drop + use<'a> {
+        struct Ranged<'a>(&'a Changer, &'a Arc<Work>);
+        impl Drop for Ranged<'_> {
+            fn drop(&mut self) {
+                self.0.ranges().retain(|range| !Arc::ptr_eq(range, self.1));
+            }
+        }
+        self.ranges().push(work.clone());
+        Ranged(self, work)
+    }
+
     /// How small and how large the part can be that `work` would resize. It goes on until that is stopped.
-    pub(crate) fn range(&self, work: &Work) -> Result<(u64, u64), Why> {
+    pub(crate) fn range(&self, work: &Arc<Work>) -> Result<(u64, u64), Why> {
         let (target, number) = (&work.target, number_of(&work.change).ok_or(Why::NoPart)?);
         let found = self.find(target)?;
         if found.listed.etag != target.etag {
@@ -1335,7 +1368,9 @@ impl Changer {
             length: part.length,
         };
         // No name is this one's.
-        let _claimed = self.check(Name::new(), &found, &same, work)?;
+        let claimed = self.check(Name::new(), &found, &same, work)?;
+        // The part is let go of before this is no longer known as a range.
+        let _held = (claimed, self.ranging(work));
         let kind = format_of(part).ok_or(Why::NotResizable)?;
         let view = self.view(&found, (part.start, part.length), InUse::all())?;
         kind.check(&view.file(), &work.stop)

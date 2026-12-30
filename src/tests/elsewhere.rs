@@ -66,5 +66,9 @@ fn nothing_there_can_be_opened_or_claimed() {
         Elsewhere.claim("sda", None).err().map(why),
         Some(WHY.to_owned())
     );
-    assert!(!Elsewhere.is_held("sda") && !Elsewhere.take_up("sda"));
+    assert!(
+        !Elsewhere.is_held("sda")
+            && !Elsewhere.take_up("sda")
+            && !Elsewhere.has("sda", ".".as_ref())
+    );
 }

@@ -111,7 +111,7 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
                     length: 0,
                 };
                 let target = Target::from_bytes(&asked.target);
-                Ranging(target.map(|target| Work::new(target, resize)))
+                Ranging(target.map(|target| Arc::new(Work::new(target, resize))))
             },
             ranging: move |ranging: Arc<Ranging>, _| {
                 let changer = ranger.clone();
@@ -163,7 +163,7 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
 }
 
 /// A range that is worked out, as for a resize; none if it is of no disk.
-pub struct Ranging(pub(crate) Option<Work>);
+pub struct Ranging(pub(crate) Option<Arc<Work>>);
 
 /// Takes in a disk image, for a change that wants it.
 pub struct Taking {

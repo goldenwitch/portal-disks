@@ -264,9 +264,13 @@ pub(crate) fn is_apart(
         from: start,
         end: start.saturating_add(length),
     };
-    // Either half of a GPT is read where the other isn't whole, and both count.
+    let table = read(disk, sector)?;
+    if table != read(&without, sector)? {
+        return Ok(false);
+    }
+    // Either half of a GPT is read where the other isn't whole, and both count. Another table's disk can have one left from before.
     let halves = |disk: &dyn Bytes| {
         [1, disk.length() / sector - 1].map(|at| half(disk, sector, at).unwrap_or_default())
     };
-    Ok(read(disk, sector)? == read(&without, sector)? && halves(disk) == halves(&without))
+    Ok(!matches!(table, Table::Gpt(_)) || halves(disk) == halves(&without))
 }

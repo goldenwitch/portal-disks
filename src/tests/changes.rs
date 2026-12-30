@@ -149,7 +149,8 @@ impl Bench {
 
     fn range(&self, target: &crate::Target, number: u64) -> Result<(u64, u64), Why> {
         let resize = Change::Resize { number, length: 0 };
-        self.changer.range(&Work::new(target.clone(), resize))
+        self.changer
+            .range(&Arc::new(Work::new(target.clone(), resize)))
     }
 
     async fn start(&self, change: Change) -> (Name, Arc<Work>, mpsc::Sender<Fed>) {
@@ -1281,6 +1282,8 @@ async fn a_change_waits_for_the_journal_that_it_was_begun_in() {
         journal: FolderJournal::at(bench.kept.path().join("other")).expect("a journal"),
         looks: AtomicUsize::new(0),
     });
+    // An application's own journal need not be in a folder.
+    assert_eq!(other.folder(), None);
     bench.changer.attach(Some(other.clone()));
     // It looks there for what it has told so far, finds nothing, and tells it nothing.
     while other.looks.load(Ordering::SeqCst) < 2 {
@@ -2109,6 +2112,10 @@ async fn a_part_that_lies_over_the_table_or_another_part_is_left_alone() {
         }
         assert!(bench.image() == before);
     }
+    // One right after the table is no such part.
+    let bench = Bench::new(40);
+    write_mbr(&bench.disk, [(1, 40960), (0, 0), (0, 0), (0, 0)]);
+    assert_eq!(bench.disk().await.allows(&format(Some(1), None)), Ok(()));
     // One right beside another is.
     let bench = Bench::new(40);
     write_mbr(&bench.disk, [(2048, 20480), (22528, 20480), (0, 0), (0, 0)]);
@@ -2212,18 +2219,43 @@ async fn a_change_that_only_the_journal_does_not_know_is_done_whichever_way_it_i
         assert_eq!(bench.go_on(name, way).await, DONE);
         assert!(bench.image() == used);
     }
-    // One half of the table is enough for the system to see a part.
+    // The first half of the table is the one that a system goes by, or the second where the first isn't whole.
+    for is_damaged in [false, true] {
+        let mut bench = Bench::new(60);
+        assert_eq!(bench.make(make(2, 5, None)).await, DONE);
+        if is_damaged {
+            write(&bench.disk, 512, &[0; 512]);
+        }
+        let before = bench.image();
+        let name = bench.cut_after(2, make(10, 40, None)).await;
+        let made = bench.image();
+        let (first, second) = (..MIB as usize, 59 * MIB as usize..);
+        // Only the half that is written first is.
+        if is_damaged {
+            write(&bench.disk, 59 * MIB, &before[second]);
+        } else {
+            write(&bench.disk, 0, &before[first]);
+            assert_eq!(
+                bench.go_on(name, Way::Reverse).await,
+                Outcome::NotDone(Why::Stopped)
+            );
+            assert!(bench.image() == before);
+            continue;
+        }
+        let is_kept = |outcome: Outcome| {
+            let Outcome::CutOff(cut) = outcome else {
+                panic!("its part is gone")
+            };
+            assert_eq!((cut.why, cut.reversible), (Why::NotReversible, false));
+        };
+        is_kept(bench.go_on(name, Way::Reverse).await);
+        is_kept(bench.changer.outcome(name).expect("read").expect("there").2);
+        assert_eq!(bench.go_on(name, Way::Finish).await, DONE);
+        assert!(bench.image() == made);
+    }
     let mut bench = Bench::new(60);
-    let before = bench.image();
-    let name = bench.cut_after(2, make(2, 50, None)).await;
+    assert_eq!(bench.make(make(2, 50, None)).await, DONE);
     let made = bench.image();
-    write(&bench.disk, 59 * MIB, &before[59 * MIB as usize..]);
-    let Outcome::CutOff(cut) = bench.go_on(name, Way::Reverse).await else {
-        panic!("its part is gone")
-    };
-    assert_eq!(cut.why, Why::NotReversible);
-    assert_eq!(bench.go_on(name, Way::Finish).await, DONE);
-    assert!(bench.image() == made);
     // With neither, it can be reversed.
     let name = bench.cut_after(2, Change::Delete { number: 1 }).await;
     write(&bench.disk, 0, &made);
@@ -2351,13 +2383,76 @@ async fn a_range_that_is_stopped_lets_go_of_the_part() {
     let bench = Bench::new(60);
     assert_eq!(bench.make(make(2, 50, Some(Format::Ext4))).await, DONE);
     let target = bench.disk().await.target();
-    let work = Work::new(
+    let work = Arc::new(Work::new(
         target,
         Change::Resize {
             number: 1,
             length: 0,
         },
-    );
+    ));
     work.stop();
     assert_eq!(bench.changer.range(&work), Err(Why::Stopped));
+}
+
+#[tokio::test]
+async fn an_older_table_is_not_taken_for_the_one_that_the_disk_has() {
+    let bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 10, None)).await, DONE);
+    // An MBR takes the place of the first half, and its part goes over the second.
+    write(&bench.disk, 0, &[0; 34 * 512]);
+    write_mbr(
+        &bench.disk,
+        [(2048, 38 * 2048 + 2048), (0, 0), (0, 0), (0, 0)],
+    );
+    assert_eq!(bench.make(format(Some(1), Some(Format::Ext4))).await, DONE);
+}
+
+#[tokio::test]
+async fn a_range_that_no_one_waits_for_is_waited_out() {
+    let mut bench = Bench::new(40);
+    let claims = Arc::new(Claims {
+        linux: Linux::at(bench.computer.path()),
+        claimed: Mutex::default(),
+        is_taken: AtomicBool::new(false),
+        panics: AtomicBool::new(false),
+        says_nothing: AtomicBool::new(false),
+    });
+    let kept = bench.kept.path().to_owned();
+    bench.changer = Arc::new(Changer::new(
+        claims.clone(),
+        Arc::new(|_, _| None),
+        256 * MIB,
+        kept,
+    ));
+    bench.changer.attach(Some(bench.journal.clone()));
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    let target = bench.disk().await.target();
+    let range = Arc::new(Work::new(
+        target,
+        Change::Resize {
+            number: 1,
+            length: 0,
+        },
+    ));
+    let ranging = bench.changer.ranging(&range);
+    claims.is_taken.store(true, Ordering::SeqCst);
+    let erase = || format(Some(1), None);
+    // Someone waits for it still.
+    assert_eq!(
+        bench.make(erase()).await,
+        Outcome::NotDone(Why::InUse(Use::Held))
+    );
+    range.stop();
+    let (_, work, _feed) = bench.start(erase()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(work.outcome.borrow().is_none());
+    claims.is_taken.store(false, Ordering::SeqCst);
+    assert_eq!(ended(&work).await, DONE);
+    // Once it is over, what has the part is something else.
+    claims.is_taken.store(true, Ordering::SeqCst);
+    drop(ranging);
+    assert_eq!(
+        bench.make(erase()).await,
+        Outcome::NotDone(Why::InUse(Use::Held))
+    );
 }
