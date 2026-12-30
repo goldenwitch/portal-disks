@@ -25,6 +25,7 @@ fn named(kind: &str, name: &str, used: Option<u64>) -> Holds {
         kind: kind.to_owned(),
         name: name.to_owned(),
         used,
+        asleep: (!matches!(kind, "ntfs")).then_some(false),
     }
 }
 
@@ -195,7 +196,7 @@ fn a_fat_filesystem_is_called_as_its_root_folder_says() {
 #[test]
 fn an_ext_filesystem_is_told_by_what_it_can_do() {
     let ext = |compatible: u8, incompatible: u8, read_only: u8| {
-        let ext: [(usize, &[u8]); 7] = [
+        let ext: [(usize, &[u8]); 8] = [
             (1024 + 56, &[0x53, 0xEF]),
             (1024 + 92, &[compatible]),
             (1024 + 96, &[incompatible]),
@@ -204,6 +205,8 @@ fn an_ext_filesystem_is_told_by_what_it_can_do() {
             (1024 + 4, &[100]),
             (1024 + 12, &[40]),
             (1024 + 24, &[2]),
+            // It was closed properly.
+            (1024 + 58, &[1]),
         ];
         let high: [(usize, &[u8]); 1] = [(1024 + 336, &[1])];
         found(&[&ext[..], &high].concat())
@@ -213,7 +216,13 @@ fn an_ext_filesystem_is_told_by_what_it_can_do() {
     assert_eq!(ext(0x04, 0x12, 0x07), named("ext3", "", small));
     assert_eq!(ext(0x04, 0x42, 0), named("ext4", "", small));
     // It is mounted, or wasn't closed properly, and the count can be an old one.
-    assert_eq!(ext(0x04, 0x46, 0), named("ext4", "", None));
+    let unclosed = |used| Holds::Filesystem {
+        kind: "ext4".to_owned(),
+        name: String::new(),
+        used,
+        asleep: None,
+    };
+    assert_eq!(ext(0x04, 0x46, 0), unclosed(None));
     assert_eq!(ext(0x04, 0x02, 0x08), named("ext4", "", small));
     assert_eq!(
         ext(0x04, 0xC2, 0),
@@ -223,14 +232,21 @@ fn an_ext_filesystem_is_told_by_what_it_can_do() {
 
 #[test]
 fn numbers_that_make_no_sense_are_not_counted() {
-    let fewer: [(usize, &[u8]); 2] = [(1080, &[0x53, 0xEF]), (1024 + 12, &[40])];
+    let closed: (usize, &[u8]) = (1082, &[1]);
+    let fewer: [(usize, &[u8]); 3] = [(1080, &[0x53, 0xEF]), (1024 + 12, &[40]), closed];
     assert_eq!(found(&fewer), named("ext2", "", None));
-    let blocks: [(usize, &[u8]); 3] = [
+    let blocks: [(usize, &[u8]); 4] = [
+        closed,
         (1080, &[0x53, 0xEF]),
         (1024 + 4, &[0xFF; 4]),
         (1024 + 24, &[60]),
     ];
     assert_eq!(found(&blocks), named("ext2", "", None));
+    // One that doesn't say that it was closed can be in use by a system that sleeps.
+    let Holds::Filesystem { asleep, .. } = found(&fewer[..2]) else {
+        panic!("it is a filesystem")
+    };
+    assert_eq!(asleep, None);
 }
 
 #[test]

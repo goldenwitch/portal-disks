@@ -145,6 +145,8 @@ fn filesystem(start: &[u8]) -> Option<Found> {
         kind: kind.to_owned(),
         name,
         used,
+        // Whether Windows is, its own tool has to tell.
+        asleep: (kind != "ntfs").then_some(false),
     };
     let signed = start[510..512] == [0x55, 0xAA];
     if start[3..].starts_with(b"NTFS    ") {
@@ -228,6 +230,8 @@ fn ext(superblock: &[u8]) -> Found {
     let used = wide(4, 336)
         .checked_sub(wide(12, 344))
         .filter(|_| incompatible & 0x4 == 0);
+    // It says that it was closed, and has no changes that aren't written yet.
+    let is_closed = u16_at(superblock, 58) & 1 == 1 && incompatible & 0x4 == 0;
     // A block is of 64 KiB at most.
     let block = Some(u32_at(superblock, 24)).filter(|&shift| shift <= 6);
     let holds = Holds::Filesystem {
@@ -236,6 +240,8 @@ fn ext(superblock: &[u8]) -> Found {
         used: block
             .zip(used)
             .and_then(|(shift, used)| used.checked_mul(1024 << shift)),
+        // A Linux that sleeps in a file, or in what is encrypted, can have it in use.
+        asleep: is_closed.then_some(false),
     };
     (holds, superblock[104..120].to_vec())
 }

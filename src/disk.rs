@@ -85,6 +85,9 @@ pub enum Holds {
         name: String,
         /// In bytes, where the server can tell.
         used: Option<u64>,
+        /// Whether a system is asleep on it, that is, left its memory there to go on from; none if the server can't tell. It can't of an ext
+        /// filesystem that wasn't closed properly.
+        asleep: Option<bool>,
     },
     /// Linux's swap. A system that is asleep left its memory there, to go on from.
     Swap { asleep: bool },
@@ -100,6 +103,21 @@ pub enum Holds {
     Unknown,
     /// It couldn't be read, and why, for a person to read.
     Unread(String),
+}
+
+impl Holds {
+    /// Whether a system is known to be asleep on it.
+    #[must_use]
+    pub fn is_asleep(&self) -> bool {
+        matches!(
+            self,
+            Self::Swap { asleep: true }
+                | Self::Filesystem {
+                    asleep: Some(true),
+                    ..
+                }
+        )
+    }
 }
 
 /// What has a disk or a part in use on the server.

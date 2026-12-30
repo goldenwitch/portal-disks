@@ -31,23 +31,11 @@ const USES: usize = 16;
 
 pub(crate) struct Linux {
     root: PathBuf,
-    /// Whether files that are used as disks are listed too.
-    loops: bool,
 }
 
 impl Linux {
     pub(crate) fn at(root: impl Into<PathBuf>) -> Self {
-        Self {
-            root: root.into(),
-            loops: false,
-        }
-    }
-
-    pub(crate) fn with_loops() -> Self {
-        Self {
-            root: "/".into(),
-            loops: true,
-        }
+        Self { root: root.into() }
     }
 
     fn path(&self, path: &str) -> PathBuf {
@@ -353,8 +341,7 @@ impl Computer for Linux {
         let disks = all.iter().filter(|name| {
             let of = |what: &str| format!("sys/block/{name}/{what}");
             // One with no device is made of others, or of memory or a file. A hidden one is a way to a disk that is listed too.
-            (self.path(&of("device")).exists()
-                || self.loops && self.path(&of("loop/backing_file")).exists())
+            self.path(&of("device")).exists()
                 && self.number(&of("size")) > 0
                 && self.number(&of("hidden")) == 0
         });

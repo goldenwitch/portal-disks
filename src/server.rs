@@ -2,7 +2,8 @@
 //! The computer that has the disks.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -12,13 +13,14 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::bytes::{Bytes, Within};
-use crate::change::{Change, Target};
+use crate::change::{Change, Format, Target};
 use crate::changer::{Changer, Protects};
 use crate::disk::{Disk, Etag, Has, Holds, Part, Space, Table, Use};
 use crate::disks::{self, list};
 use crate::engine::Device;
 use crate::journal::{Journal, Name};
 use crate::later::cut;
+use crate::view::{InUse, View};
 use crate::{holds, serving, table};
 
 /// The server's bindings for one session, which the application passes with its own.
@@ -111,10 +113,10 @@ impl Disk {
     }
 }
 
-/// A disk as a listing has it.
+/// A disk as a listing has it, but for whether a Windows is asleep on it.
 pub(crate) fn listed(computer: &dyn Computer, known: Known) -> Disk {
     let unread = known.clone();
-    disk(look(computer, known).unwrap_or_else(|why| Looked::unread(unread, why)))
+    disk(look(computer, known, None).unwrap_or_else(|why| Looked::unread(unread, why)))
 }
 
 /// Lets clients see and change this computer's disks. One serves every session.
@@ -178,18 +180,6 @@ impl Server {
     #[must_use]
     pub fn holding(self, most: u64) -> Self {
         Self::with(self.computer, self.protects, most, self.among)
-    }
-
-    /// Has files that are used as disks, by loop devices, listed and changed too, which an application can be tried on. The computer's own disks are listed
-    /// and changed all the same. This is for before
-    /// the first session.
-    #[must_use]
-    pub fn with_loops(self) -> Self {
-        #[cfg(target_os = "linux")]
-        let computer = Arc::new(crate::linux::Linux::with_loops());
-        #[cfg(not(target_os = "linux"))]
-        let computer = self.computer;
-        Self::with(computer, self.protects, self.most, self.among)
     }
 
     /// Attaches the journal, in place of any before it. No change is made without one.
@@ -313,9 +303,10 @@ impl Server {
         let turn = self.turn(&known.name);
         let read = async {
             let turn = turn.lock_owned().await;
+            let among = self.among.clone();
             let read = tokio::task::spawn_blocking(move || {
                 let _turn = turn;
-                look(&*computer, asked)
+                look(&*computer, asked, Some(&among))
             });
             read.await
                 .unwrap_or_else(|_| Err("reading it failed".to_owned()))
@@ -367,17 +358,60 @@ fn hold(computer: &dyn Computer, known: &mut Known) {
     }
 }
 
-fn look(computer: &dyn Computer, mut known: Known) -> Result<Looked, String> {
+/// A disk that is only looked at. What a tool writes to a view of it is held back, and goes nowhere.
+struct ReadOnly(Arc<dyn Bytes>);
+
+impl Bytes for ReadOnly {
+    fn length(&self) -> u64 {
+        self.0.length()
+    }
+    fn read_at(&self, into: &mut [u8], at: u64) -> std::io::Result<()> {
+        self.0.read_at(into, at)
+    }
+}
+
+impl Device for ReadOnly {
+    fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::ReadOnlyFilesystem.into())
+    }
+    fn keep(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn read_back(&self, into: &mut [u8], at: u64) -> std::io::Result<()> {
+        self.0.read_at(into, at)
+    }
+}
+
+/// Has the tool for it tell whether a Windows is asleep on an NTFS filesystem. A listing is good without it.
+fn wake(holds: &mut Holds, disk: &Arc<dyn Bytes>, place: (u64, u64), among: Option<&Path>) {
+    let Holds::Filesystem { kind, asleep, .. } = holds else {
+        return;
+    };
+    if kind == "ntfs"
+        && let Some(among) = among
+    {
+        let disk = Arc::new(ReadOnly(disk.clone()));
+        // The tool writes next to nothing.
+        let view = View::of(disk, place, InUse::all(), 16 << 20, among);
+        *asleep = view
+            .ok()
+            .and_then(|view| Format::is_asleep(&view.file(), &AtomicBool::new(false)).ok());
+    }
+}
+
+/// Reads what is on a disk. Whether a Windows is asleep there is found out by views in `among`, if there is one.
+fn look(computer: &dyn Computer, mut known: Known, among: Option<&Path>) -> Result<Looked, String> {
     hold(computer, &mut known);
     let why = |error: std::io::Error| words(&error);
-    let disk = computer.open(&known.name).map_err(why)?;
-    let disk = &*disk;
+    let whole: Arc<dyn Bytes> = computer.open(&known.name).map_err(why)?.into();
+    let disk = &*whole;
     let (kind, entries) = match table::read(disk, known.sector).map_err(why)? {
         table::Table::Gpt(entries) => (Table::Gpt, entries),
         table::Table::Mbr(entries) => (Table::Mbr, entries),
         table::Table::Missized(sector, entries) => return Ok(missized(known, sector, &entries)),
         table::Table::None => {
-            let (found, marks) = holds::read(disk).map_err(why)?;
+            let (mut found, marks) = holds::read(disk).map_err(why)?;
+            wake(&mut found, &whole, (0, disk.length()), among);
             let has = Has::Whole(found);
             return Ok(Looked {
                 known,
@@ -406,8 +440,10 @@ fn look(computer: &dyn Computer, mut known: Known) -> Result<Looked, String> {
         .map(|(start, length)| (start, Space::Free { start, length }))
         .collect();
     for entry in entries {
-        let (found, ident) = holds::read(&part_of(disk, &entry))
-            .unwrap_or_else(|error| (Holds::Unread(words(&error)), Vec::new()));
+        let part = part_of(disk, &entry);
+        let (mut found, ident) =
+            holds::read(&part).unwrap_or_else(|error| (Holds::Unread(words(&error)), Vec::new()));
+        wake(&mut found, &whole, (part.start, part.length), among);
         marks.extend([entry.marks, ident].concat());
         let uses = known.parts.iter().find(|part| part.start == entry.start);
         let part = Part {
@@ -617,11 +653,18 @@ fn said(disk: Disk) -> Vec<list::Listing> {
 
 fn holding(holds: Holds) -> list::Listing {
     match holds {
-        Holds::Filesystem { kind, name, used } => disks::Filesystem {
+        Holds::Filesystem {
+            kind,
+            name,
+            used,
+            asleep,
+        } => disks::Filesystem {
             kind: cut(&kind, 32),
             name: cut(&name, 1024),
             counted: used.is_some(),
             used: used.unwrap_or_default(),
+            told: asleep.is_some(),
+            asleep: asleep.unwrap_or_default(),
         }
         .into(),
         Holds::Swap { asleep } => disks::Swap { asleep }.into(),

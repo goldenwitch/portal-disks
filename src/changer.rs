@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
 use crate::change::{Change, CutOff, Fields, Outcome, Target, Why, field};
@@ -36,18 +35,21 @@ pub(crate) type Protects = Arc<dyn Fn(&Disk, Option<&Part>) -> Option<String> + 
 pub(crate) enum Fed {
     /// From this place in it on.
     Bytes(u64, Vec<u8>),
-    /// That was all of it, up to this place, as the feed of this number has it.
-    All(u64, u64),
-    /// No more of it can be had from the feed of this number.
-    Gone(u64),
+    /// That was all of it, up to this place.
+    All(u64),
+    /// It isn't the one that the disk has the start of.
+    Other,
+    /// No more of it can be had.
+    Gone,
 }
+
+/// The stretches of a disk image that are there: where each ends, and its digest.
+pub(crate) type Stretches = Arc<[(u64, [u8; 32])]>;
 
 /// A change that is under way, or whose outcome is waited for.
 pub(crate) struct Work {
     pub(crate) target: Target,
     pub(crate) change: Change,
-    /// Whether a disk image that is gone on with is given from its start, to see that it is the same.
-    checks: bool,
     stop: AtomicBool,
     /// Whether a journal can have anything of it.
     begun: AtomicBool,
@@ -56,16 +58,14 @@ pub(crate) struct Work {
     of: AtomicU64,
     /// How much a format may have written over, once it may.
     most: AtomicU64,
-    /// Where a disk image is wanted from, once it is.
-    pub(crate) wants: watch::Sender<Option<u64>>,
+    /// What is there of a disk image, once the rest is wanted.
+    pub(crate) wants: watch::Sender<Option<Stretches>>,
     pub(crate) outcome: watch::Sender<Option<Outcome>>,
     /// Where a disk image is given, and where it is taken by the one that writes it.
     pub(crate) feed: mpsc::Sender<Fed>,
     fed: Mutex<mpsc::Receiver<Fed>>,
-    /// How many feeds there were. The last one counts, where another was begun in a new session.
-    feeds: AtomicU64,
-    /// Where the next byte of the disk image is wanted from now.
-    next: AtomicU64,
+    /// Whether someone gives the disk image. No one else can go on with it, who could have another.
+    is_fed: AtomicBool,
 }
 
 impl Work {
@@ -74,11 +74,9 @@ impl Work {
         Self {
             feed,
             fed: Mutex::new(fed),
-            feeds: AtomicU64::new(0),
-            next: AtomicU64::new(0),
+            is_fed: AtomicBool::new(false),
             target,
             change,
-            checks: false,
             stop: AtomicBool::new(false),
             begun: AtomicBool::new(false),
             done: AtomicU64::new(0),
@@ -92,7 +90,7 @@ impl Work {
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         // One that waits for a disk image looks only when something comes. If there is no room, something does.
-        let _ = self.feed.try_send(Fed::Gone(0));
+        let _ = self.feed.try_send(Fed::Gone);
     }
 
     /// Says what came of it, and takes no more of a disk image.
@@ -104,13 +102,18 @@ impl Work {
         self.outcome.send_replace(Some(outcome));
     }
 
-    /// The number of a new feed.
-    pub(crate) fn new_feed(&self) -> u64 {
-        self.feeds.fetch_add(1, Ordering::Relaxed) + 1
+    /// Has the disk image given by the one who asks, and says whether that is the first.
+    pub(crate) fn is_first_fed(&self) -> bool {
+        !self.is_fed.swap(true, Ordering::Relaxed)
     }
 
-    pub(crate) fn next(&self) -> u64 {
-        self.next.load(Ordering::Relaxed)
+    pub(crate) fn is_fed(&self) -> bool {
+        self.is_fed.load(Ordering::Relaxed)
+    }
+
+    /// Whether this is that change, to a disk that can have been changed since.
+    fn is_of(&self, target: &Target, change: &Change) -> bool {
+        self.target.is_same(target) && self.change == *change
     }
 
     fn is_stopped(&self) -> bool {
@@ -390,25 +393,31 @@ impl Changer {
     }
 
     /// Takes a change on, if it isn't yet, on a thread of its own. One that comes twice by one name is one change.
-    pub(crate) fn begin(self: &Arc<Self>, name: Name, target: Target, change: Change) -> Arc<Work> {
-        let (work, is_new) = {
+    pub(crate) fn begin(
+        self: &Arc<Self>,
+        name: Name,
+        target: Target,
+        change: Change,
+    ) -> Result<Arc<Work>, Why> {
+        let work = {
             let _settling = self.settling();
             let mut works = self.works();
             if let Some(work) = works.get(&name) {
-                (work.clone(), false)
-            } else {
-                let work = Arc::new(Work::new(target, change));
-                works.insert(name, work.clone());
-                (work, true)
+                return if work.is_of(&target, &change) {
+                    Ok(work.clone())
+                } else {
+                    Err(Why::OtherChange)
+                };
             }
+            let work = Arc::new(Work::new(target, change));
+            works.insert(name, work.clone());
+            work
         };
-        if is_new {
-            let (changer, own) = (self.clone(), work.clone());
-            std::thread::spawn(move || {
-                changer.settle(name, &own, || changer.make(name, &own));
-            });
-        }
-        work
+        let (changer, own) = (self.clone(), work.clone());
+        std::thread::spawn(move || {
+            changer.settle(name, &own, || changer.make(name, &own));
+        });
+        Ok(work)
     }
 
     /// Has a change go its way, and says what came of it. It ends even if this goes wrong in a way that no one thought of, and the
@@ -417,7 +426,10 @@ impl Changer {
         let went = std::panic::catch_unwind(std::panic::AssertUnwindSafe(goes));
         let outcome = went
             .unwrap_or_else(|_| Outcome::NotKnown(Why::Tool("the server failed at it".to_owned())));
-        if matches!(outcome, Outcome::NotKnown(_)) {
+        if matches!(
+            outcome,
+            Outcome::NotKnown(_) | Outcome::NotDone(Why::OtherChange)
+        ) {
             // It is looked for again when it is asked for again.
             self.works().remove(&name);
         }
@@ -432,17 +444,11 @@ impl Changer {
     }
 
     /// Goes on with one that was cut off.
-    pub(crate) fn go_on(
-        self: &Arc<Self>,
-        name: Name,
-        way: Way,
-        checks: bool,
-    ) -> Result<Arc<Work>, Why> {
+    pub(crate) fn go_on(self: &Arc<Self>, name: Name, way: Way) -> Result<Arc<Work>, Why> {
         let _settling = self.settling();
         let state = self.state(name)?.ok_or(Why::NoPart)?;
         let (target, change) = of_asked(&state.asked()).ok_or(Why::Changed)?;
         let work = Arc::new(Work {
-            checks,
             begun: AtomicBool::new(true),
             ..Work::new(target, change)
         });
@@ -761,7 +767,13 @@ impl Changer {
     fn make(&self, name: Name, work: &Work) -> Outcome {
         // It can have been asked for before the server started again.
         match self.outcome(name) {
-            Ok(Some((_, _, outcome))) => return outcome,
+            Ok(Some((target, change, outcome))) => {
+                return if work.is_of(&target, &change) {
+                    outcome
+                } else {
+                    Outcome::NotDone(Why::OtherChange)
+                };
+            }
             Ok(None) => {}
             // It can have been begun.
             Err(why) => return Outcome::NotKnown(why),
@@ -1137,10 +1149,11 @@ impl Changer {
         };
         // Nothing is erased before it is known that a computer could start from it here.
         let safe = far.as_ref().map_or(0, |far| far.safe);
-        if let (Some(image), Some(far), true) = (&mut image, &far, work.checks) {
-            image.compare(far).map_err(not)?;
-        }
         if let Some(image) = &mut image {
+            work.done.store(safe, Ordering::Relaxed);
+            // One that is written again from its start has a stretch of no length.
+            let there = far.iter().flat_map(|far| &far.stretches);
+            image.has = there.filter(|(end, _)| *end > 0).copied().collect();
             let first = image.next_stretch(safe).map_err(not)?;
             if safe == 0 && part.is_none() && holds::is_missized(first, found.listed.sector) {
                 return Err(not(Why::Missized));
@@ -1434,6 +1447,8 @@ struct Image<'a> {
     /// How long it was said to be, and the room that it has.
     said: Option<u64>,
     room: u64,
+    /// What is there of it from before.
+    has: Stretches,
     /// What has come and isn't written, and whether that is the end of it.
     came: Vec<u8>,
     ended: bool,
@@ -1449,6 +1464,7 @@ impl<'a> Image<'a> {
             fed,
             said,
             room,
+            has: Arc::default(),
             came: Vec::new(),
             ended: false,
             at: 0,
@@ -1466,34 +1482,19 @@ impl<'a> Image<'a> {
             self.at = from;
         }
         // It is asked for once, and then comes to its end.
-        self.work.next.store(self.wanted(), Ordering::Relaxed);
         if self.work.wants.borrow().is_none() {
-            self.work.wants.send_replace(Some(self.at));
+            self.work.wants.send_replace(Some(self.has.clone()));
         }
         while !self.ended && (self.came.len() as u64) < STRETCH {
             if self.work.is_stopped() {
                 return Err(Why::Stopped);
             }
             let wanted = self.wanted();
-            self.work.next.store(wanted, Ordering::Relaxed);
             match self.fed.blocking_recv() {
-                // An earlier session's feed can still be giving what this one gives too.
-                Some(Fed::Bytes(at, bytes)) if at <= wanted => {
-                    let known = (wanted - at).min(bytes.len() as u64) as usize;
-                    self.came.extend(&bytes[known..]);
-                }
-                Some(Fed::Bytes(..)) => return Err(Why::OtherImage),
-                Some(Fed::All(feed, at)) if feed == self.work.feeds.load(Ordering::Relaxed) => {
-                    if at != wanted {
-                        return Err(Why::OtherImage);
-                    }
-                    self.ended = true;
-                }
-                Some(Fed::Gone(feed)) if feed == self.work.feeds.load(Ordering::Relaxed) => {
-                    return Err(Why::Stopped);
-                }
-                Some(Fed::All(..) | Fed::Gone(_)) => {}
-                None => return Err(Why::Stopped),
+                Some(Fed::Bytes(at, bytes)) if at == wanted => self.came.extend(bytes),
+                Some(Fed::All(at)) if at == wanted => self.ended = true,
+                Some(Fed::Bytes(..) | Fed::All(_) | Fed::Other) => return Err(Why::OtherImage),
+                Some(Fed::Gone) | None => return Err(Why::Stopped),
             }
             let end = self.wanted();
             if end > self.room {
@@ -1505,21 +1506,6 @@ impl<'a> Image<'a> {
             }
         }
         Ok(&self.came)
-    }
-
-    /// Takes in what is there already, and compares it with what was written.
-    fn compare(&mut self, far: &Far) -> Result<(), Why> {
-        for &(end, digest) in &far.stretches {
-            self.next_stretch(self.at)?;
-            let length = (end - self.at) as usize;
-            let is_same = |came: &[u8]| <[u8; 32]>::from(Sha256::digest(came)) == digest;
-            if !self.came.get(..length).is_some_and(is_same) {
-                return Err(Why::OtherImage);
-            }
-            self.came.drain(..length);
-            self.at = end;
-        }
-        Ok(())
     }
 
     /// Writes what is left of it, and gives its first MiB.
@@ -1535,7 +1521,6 @@ impl<'a> Image<'a> {
         } else {
             first_of(journal, name)?
         };
-        self.work.done.store(safe, Ordering::Relaxed);
         loop {
             self.next_stretch(safe)?;
             if self.came.is_empty() {

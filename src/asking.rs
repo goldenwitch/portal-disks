@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 //! The client's side of changes, and the journal that it keeps for the server.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use contracts_behaviors::typed::{Answer, Awaited, End, Given, Next, Source};
 use contracts_behaviors::{ConversationId, Failed, Refusal, Session};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::change::{Change, CutOff, Outcome, Target, Why};
@@ -22,6 +24,12 @@ const RECORD: usize = 1 << 30;
 
 /// The most bytes of a disk image in one message.
 const PIECE: usize = 65536;
+
+/// The most stretches of a disk image that a server can have. No disk is so large.
+const STRETCHES: usize = 1 << 22;
+
+/// The stretches of a disk image that the server has: where each ends, and its digest.
+type Stretches = Arc<[(u64, [u8; 32])]>;
 
 /// The journal that the application keeps here for the server, if it does.
 pub(crate) type Kept = Option<Arc<dyn Journal>>;
@@ -218,11 +226,9 @@ pub enum Said {
         done: u64,
         of: Option<u64>,
     },
-    /// The server wants the disk image, from this place in it to its end. It says so once, and the application gives it by
-    /// [`Changing::feed`].
-    Wants {
-        from: u64,
-    },
+    /// The server wants the disk image, from its start. It says so once, and the application gives it by [`Changing::feed`]. It isn't said
+    /// where someone else gives it already.
+    Wants,
     Over(Outcome),
 }
 
@@ -236,7 +242,7 @@ struct Heard {
 
 #[derive(Default)]
 struct Untaken {
-    wants: Option<u64>,
+    wants: Option<Stretches>,
     far: Option<(u64, Option<u64>)>,
     over: Option<Result<Outcome, NotAnswered>>,
 }
@@ -248,6 +254,7 @@ impl Heard {
 
     /// Takes in what is said, to its end, and gives whether the change is over by then. It can go on without being followed.
     async fn hear(&self, mut said: Awaited<change::Received>) -> bool {
+        let mut there: Vec<(u64, [u8; 32])> = Vec::new();
         loop {
             let mut is_followed = true;
             let over = match said.next().await {
@@ -255,8 +262,17 @@ impl Heard {
                     self.untaken().far = Some((it.done, Some(it.of).filter(|&of| of > 0)));
                     None
                 }
-                Next::Received(change::Received::Wants(it)) => {
-                    self.untaken().wants = Some(it.from);
+                Next::Received(change::Received::Has(it)) => {
+                    let is_next = there.last().is_none_or(|(end, _)| *end < it.end) && it.end > 0;
+                    if is_next && there.len() < STRETCHES {
+                        there.push((it.end, it.digest));
+                        continue;
+                    }
+                    is_followed = false;
+                    Some(Err(NotAnswered::Fault))
+                }
+                Next::Received(change::Received::Wants) => {
+                    self.untaken().wants = Some(there.as_slice().into());
                     None
                 }
                 Next::Received(last) => Some(outcome(last)),
@@ -282,7 +298,11 @@ fn outcome(last: change::Received) -> Result<Outcome, NotAnswered> {
             restart: it.restart,
         }),
         change::Received::NotKnown(it) => why(it.why, &it.text, it.at).map(Outcome::NotKnown),
-        change::Received::NotDone(it) => why(it.why, &it.text, it.at).map(Outcome::NotDone),
+        change::Received::NotDone(it) => match why(it.why, &it.text, it.at)? {
+            // It says nothing of the change that has the name.
+            Why::OtherChange => Err(NotAnswered::Refused(Why::OtherChange)),
+            why => Ok(Outcome::NotDone(why)),
+        },
         change::Received::CutOff(it) => why(it.why, &it.text, it.at).map(|why| {
             Outcome::CutOff(CutOff {
                 why,
@@ -293,7 +313,9 @@ fn outcome(last: change::Received) -> Result<Outcome, NotAnswered> {
         }),
         change::Received::NoChange => Err(NotAnswered::NoChange),
         // These aren't the last.
-        change::Received::Far(_) | change::Received::Wants(_) => Err(NotAnswered::Fault),
+        change::Received::Far(_) | change::Received::Has(_) | change::Received::Wants => {
+            Err(NotAnswered::Fault)
+        }
     }
 }
 
@@ -311,8 +333,8 @@ pub struct Changing<S: Session> {
     heard: Arc<Heard>,
     following: Arc<dyn Followed>,
     over: watch::Receiver<bool>,
-    /// Where the disk image was wanted from.
-    wanted: u64,
+    /// What is there of the disk image.
+    there: Stretches,
 }
 
 /// The conversation in which a change is followed, which ends once no one follows it.
@@ -396,8 +418,8 @@ impl<S: Session> Client<S> {
         .await
     }
 
-    /// Has a change that was cut off finished. A disk image is then wanted from where it stopped, and the application makes sure that it
-    /// is the same one.
+    /// Has a change that was cut off finished. A disk image is then wanted from its start again. What the disk has of it isn't sent, and is
+    /// compared: with another one, it is cut off again, as [`Why::OtherImage`].
     ///
     /// # Errors
     ///
@@ -408,25 +430,6 @@ impl<S: Session> Client<S> {
             disks::Resume {
                 name: name.0,
                 finish: true,
-                check: false,
-            },
-        )
-        .await
-    }
-
-    /// Has a disk image that was cut off finished, where the application can't tell whether it still has the same one. It is wanted from
-    /// its start, and is cut off again, as [`Why::OtherImage`], if what the disk has already is another.
-    ///
-    /// # Errors
-    ///
-    /// It can't be asked for.
-    pub async fn finish_the_same(&self, name: Name) -> Result<Changing<S>, NotAnswered> {
-        self.changing(
-            name,
-            disks::Resume {
-                name: name.0,
-                finish: true,
-                check: true,
             },
         )
         .await
@@ -443,7 +446,6 @@ impl<S: Session> Client<S> {
             disks::Resume {
                 name: name.0,
                 finish: false,
-                check: false,
             },
         )
         .await
@@ -477,7 +479,7 @@ impl<S: Session> Client<S> {
             name,
             heard,
             over,
-            wanted: 0,
+            there: Arc::default(),
         })
     }
 
@@ -582,9 +584,9 @@ impl<S: Session> Changing<S> {
         loop {
             {
                 let mut untaken = self.heard.untaken();
-                if let Some(from) = untaken.wants.take() {
-                    self.wanted = from;
-                    return Ok(Said::Wants { from });
+                if let Some(there) = untaken.wants.take() {
+                    self.there = there;
+                    return Ok(Said::Wants);
                 }
                 if let Some((done, of)) = untaken.far.take() {
                     return Ok(Said::Far { done, of });
@@ -610,7 +612,7 @@ impl<S: Session> Changing<S> {
         }
     }
 
-    /// Begins to give the disk image that the server wants, from the place in it that [`Said::Wants`] says.
+    /// Begins to give the disk image that the server wants, from its start.
     ///
     /// # Errors
     ///
@@ -619,7 +621,7 @@ impl<S: Session> Changing<S> {
         let (pieces, taken) = mpsc::channel(1);
         let asked = disks::Image {
             name: self.name.0,
-            from: self.wanted,
+            from: self.there.last().map_or(0, |(end, _)| *end),
         };
         let mut over = self.over.clone();
         let said = tokio::select! {
@@ -660,6 +662,10 @@ impl<S: Session> Changing<S> {
             all,
             ending,
             over: self.over.clone(),
+            there: self.there.iter().copied().collect(),
+            sum: Sha256::new(),
+            at: 0,
+            is_other: false,
             _following: self.following.clone(),
         })
     }
@@ -672,20 +678,31 @@ pub struct Feeding {
     /// Whether it was said that this was all.
     ending: Arc<AtomicBool>,
     over: watch::Receiver<bool>,
+    /// What the server has of it already, which is compared and not sent, and the digest of the first of that as far as this place.
+    there: VecDeque<(u64, [u8; 32])>,
+    sum: Sha256,
+    at: u64,
+    /// Whether it turned out to be another one.
+    is_other: bool,
     /// The change is followed for as long as its disk image is given, to know when it is over.
     _following: Arc<dyn Followed>,
 }
 
 impl Feeding {
-    /// Gives the next bytes, once the server has taken most of those before.
+    /// Gives the next bytes, once the server has taken most of those before. What the server has of the disk image already is only compared.
     ///
     /// # Errors
     ///
-    /// The server takes no more. The change says why.
+    /// The server takes no more, and the change says why. Or it isn't the disk image that the server has the start of, which is
+    /// [`Why::OtherImage`].
     pub async fn give(&mut self, bytes: &[u8]) -> Result<(), NotAnswered> {
         for piece in bytes.chunks(PIECE) {
             if *self.over.borrow() {
                 return Err(NotAnswered::Lost);
+            }
+            let piece = self.compared(piece).await?;
+            if piece.is_empty() {
+                continue;
             }
             let piece = disks::Bytes {
                 bytes: piece.to_vec(),
@@ -699,12 +716,44 @@ impl Feeding {
         Ok(())
     }
 
+    /// Compares what of `bytes` the server has, and gives the rest.
+    async fn compared<'a>(&mut self, mut bytes: &'a [u8]) -> Result<&'a [u8], NotAnswered> {
+        if self.is_other {
+            return Err(NotAnswered::Refused(Why::OtherImage));
+        }
+        while let Some(&(end, digest)) = self.there.front().filter(|_| !bytes.is_empty()) {
+            let (known, rest) = bytes.split_at(bytes.len().min((end - self.at) as usize));
+            self.sum.update(known);
+            (self.at, bytes) = (self.at + known.len() as u64, rest);
+            if self.at == end {
+                if <[u8; 32]>::from(self.sum.finalize_reset()) != digest {
+                    return Err(self.other().await);
+                }
+                self.there.pop_front();
+            }
+            // Nothing here waits for anything, and others have to have their turn.
+            tokio::task::yield_now().await;
+        }
+        Ok(bytes)
+    }
+
+    /// Tells the server that it has the start of another one.
+    async fn other(&mut self) -> NotAnswered {
+        self.is_other = true;
+        self.ending.store(true, Ordering::SeqCst);
+        let _ = self.pieces.send(image::Sending::Other).await;
+        NotAnswered::Refused(Why::OtherImage)
+    }
+
     /// Says that this was all of it. The change goes on until it has checked it.
     ///
     /// # Errors
     ///
-    /// The server takes no more. The change says why.
-    pub async fn end(self) -> Result<(), NotAnswered> {
+    /// As for [`Feeding::give`]. One that ends before what the server has of it is another one too.
+    pub async fn end(mut self) -> Result<(), NotAnswered> {
+        if self.is_other || !self.there.is_empty() {
+            return Err(self.other().await);
+        }
         self.ending.store(true, Ordering::SeqCst);
         let sent = self.pieces.send(image::Sending::All).await;
         sent.map_err(|_| NotAnswered::Lost)?;

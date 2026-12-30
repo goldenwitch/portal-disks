@@ -29,6 +29,7 @@ fn part(number: u64, start: u64, length: u64, kind: &str) -> Space {
         kind: kind.to_owned(),
         name: String::new(),
         used: None,
+        asleep: (kind != "ntfs").then_some(false),
     };
     let (start, length) = (start * MIB, length * MIB);
     Space::Part(Part {
@@ -404,6 +405,7 @@ fn each_why_goes_over_as_it_is_and_is_in_words_of_its_own() {
         Why::OddTable,
         Why::Unlisted(said()),
         Why::OnlyPart,
+        Why::OtherChange,
     ]);
     let mut words: Vec<_> = whys.iter().map(ToString::to_string).collect();
     #[cfg(target_os = "linux")]

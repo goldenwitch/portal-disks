@@ -193,7 +193,7 @@ impl Disk {
         if let Some(by) = self.uses.iter().find(holds_all) {
             return Err(Why::InUse(by.clone()));
         }
-        let asleep = |part: &&Part| part.holds == Holds::Swap { asleep: true };
+        let asleep = |part: &&Part| part.holds.is_asleep();
         let sleeper = self.parts().find(asleep).map(|part| part.number);
         let number = match change {
             Change::Make { start, length, .. } => {
@@ -228,8 +228,8 @@ impl Disk {
             Change::Delete { .. } | Change::Resize { .. } if mbr => Err(Why::OldTable),
             Change::Resize { length, .. } => {
                 let kind = match &part.holds {
+                    holds if holds.is_asleep() => return Err(Why::Asleep),
                     Holds::Filesystem { kind, .. } => kind.as_str(),
-                    Holds::Swap { asleep: true } => return Err(Why::Asleep),
                     _ => "",
                 };
                 if !matches!(kind, "ntfs" | "ext2" | "ext3" | "ext4") {
@@ -252,9 +252,11 @@ impl Disk {
                 _ => Err(Why::NotMendable),
             },
             Change::Discard { .. } => match &part.holds {
-                Holds::Swap { asleep: true } => Ok(()),
-                // The server looks whether a Windows is.
-                Holds::Filesystem { kind, .. } if kind == "ntfs" => Ok(()),
+                holds if holds.is_asleep() => Ok(()),
+                // The server looks again where the listing couldn't tell.
+                Holds::Filesystem {
+                    kind, asleep: None, ..
+                } if kind == "ntfs" => Ok(()),
                 _ => Err(Why::NotAsleep),
             },
             _ => self.fits(change, part.length),
@@ -386,6 +388,8 @@ pub enum Why {
     Tool(String),
     /// The server can't tell which disks it has, and why.
     Unlisted(String),
+    /// The name is another change's. The application gives each a new one.
+    OtherChange,
     /// Only a part can have a filesystem put on it. A disk that is formatted has an empty table.
     OnlyPart,
 }
@@ -445,6 +449,7 @@ impl fmt::Display for Why {
             Self::Missized => f.write_str("the disk image is divided for sectors of another size"),
             Self::Missing(tool) => write!(f, "the other computer has no {tool}"),
             Self::Tool(said) => f.write_str(said),
+            Self::OtherChange => f.write_str("the name is another change's"),
             Self::OnlyPart => f.write_str("only a part can have a filesystem put on it"),
             Self::Unlisted(why) => {
                 write!(f, "the other computer can't tell which disks it has: {why}")
@@ -737,6 +742,7 @@ impl Why {
             Self::OddTable => plain(34),
             Self::Unlisted(why) => (35, why.clone(), 0),
             Self::OnlyPart => plain(36),
+            Self::OtherChange => plain(37),
         }
     }
 
@@ -778,6 +784,7 @@ impl Why {
             34 => Self::OddTable,
             35 => Self::Unlisted(text),
             36 => Self::OnlyPart,
+            37 => Self::OtherChange,
             _ => return None,
         })
     }
