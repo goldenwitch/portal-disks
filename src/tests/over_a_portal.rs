@@ -17,6 +17,7 @@ async fn a_listing_goes_on_after_the_connection_was_lost() {
     let (server, ..) = serving(disks.collect());
     let mut settings = settings(2);
     settings.extensions = contracts_portal::extensions(&disks::contract());
+    settings.session = contracts_portal::session(&disks::contract(), settings.session);
     let community = Community::in_memory(settings).expect("a community");
     let (one, other) = (community.portal(), community.portal());
     let (one, other) = tokio::join!(

@@ -114,7 +114,3 @@ naming = client:Name(name exact 16) naming / client:Named / client:Unnamed(reaso
 limit which 1
 pace which client 64
 cancel which server 0
-
-# While a disk image fills what there is of the session, it can still be stopped, and says how far it is.
-precede settle image
-precede change image
