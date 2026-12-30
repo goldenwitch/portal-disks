@@ -14,7 +14,7 @@ vocabulary](vocabulary.md).
 ## The two computers
 
 - The **server** is the computer that has the disks. It runs Linux, and the library needs root there. On another
-  system, the library says to whoever asks that it needs Linux.
+  system, the library says to whoever asks for the disks that it needs Linux.
 - The **client** is the computer that the person is at. It runs Linux or Windows.
 - Several clients can have a session with one server. They see the same disks and the same changes.
 

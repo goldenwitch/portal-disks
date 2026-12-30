@@ -44,8 +44,10 @@ async fn a_server_without_linux_says_so_and_changes_nothing() {
     let name = Name::new();
     let change = Change::Delete { number: 1 };
     let mut changing = client.make(name, &target, &change).await.expect("asked");
-    let why = Why::Tool(WHY.to_owned());
+    let why = Why::Unlisted(WHY.to_owned());
     assert_eq!(changing.outcome().await, Ok(Outcome::NotDone(why)));
+    // Nothing was begun, so the journal has nothing of it.
+    assert_eq!(client.changes().await, Ok(Vec::new()));
     client.forget(name).await.expect("forgotten");
     server.close().await;
     server.open();

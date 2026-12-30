@@ -1730,10 +1730,15 @@ struct Claims {
     is_taken: AtomicBool,
     /// Something goes wrong that no one thought of.
     panics: AtomicBool,
+    /// The system doesn't say which disks there are.
+    says_nothing: AtomicBool,
 }
 
 impl crate::server::Computer for Claims {
     fn disks(&self) -> Result<Vec<crate::server::Known>, String> {
+        if self.says_nothing.load(Ordering::SeqCst) {
+            return Err("no /sys".to_owned());
+        }
         self.linux.disks()
     }
     fn is_held(&self, name: &str) -> bool {
@@ -1769,6 +1774,7 @@ async fn what_a_change_touches_is_claimed_and_no_more() {
         claimed: Mutex::default(),
         is_taken: AtomicBool::new(false),
         panics: AtomicBool::new(false),
+        says_nothing: AtomicBool::new(false),
     });
     let kept = bench.kept.path().to_owned();
     let watched = |bench: &mut Bench| {
@@ -1982,4 +1988,39 @@ async fn a_format_that_lost_its_journal_says_that_all_can_be_written_over() {
         (cut.reversible, cut.written, cut.most),
         (false, 0, 60 * MIB)
     );
+}
+
+#[tokio::test]
+async fn why_no_disk_is_known_is_said_and_a_change_can_go_on_afterwards() {
+    for (way, after) in [
+        (Way::Finish, DONE),
+        (Way::Reverse, Outcome::NotDone(Why::Stopped)),
+    ] {
+        let mut bench = Bench::new(40);
+        let target = bench.disk().await.target();
+        let name = bench.cut_after(2, make(2, 10, None)).await;
+        let claims = Arc::new(Claims {
+            linux: Linux::at(bench.computer.path()),
+            claimed: Mutex::default(),
+            is_taken: AtomicBool::new(false),
+            panics: AtomicBool::new(false),
+            says_nothing: AtomicBool::new(true),
+        });
+        let kept = bench.kept.path().to_owned();
+        bench.changer = Arc::new(Changer::new(
+            claims.clone(),
+            Arc::new(|_, _| None),
+            256 * MIB,
+            kept,
+        ));
+        bench.changer.attach(Some(bench.journal.clone()));
+        let why = Why::Unlisted("no /sys".to_owned());
+        assert_eq!(bench.changer.range(&target, 1), Err(why.clone()));
+        let Outcome::CutOff(cut) = bench.go_on(name, way).await else {
+            panic!("it went on")
+        };
+        assert_eq!((cut.why, cut.reversible), (why, true));
+        claims.says_nothing.store(false, Ordering::SeqCst);
+        assert_eq!(bench.go_on(name, way).await, after);
+    }
 }

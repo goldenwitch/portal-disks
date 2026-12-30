@@ -355,8 +355,10 @@ pub enum Why {
     Missized,
     /// The server doesn't have this tool.
     Missing(String),
-    /// The filesystem is damaged, its tool failed, or the server can't tell which disks it has, and what was said of it.
+    /// The filesystem is damaged, or its tool failed, and what it said.
     Tool(String),
+    /// The server can't tell which disks it has, and why.
+    Unlisted(String),
 }
 
 impl fmt::Display for Why {
@@ -414,6 +416,9 @@ impl fmt::Display for Why {
             Self::Missized => f.write_str("the disk image is divided for sectors of another size"),
             Self::Missing(tool) => write!(f, "the other computer has no {tool}"),
             Self::Tool(said) => f.write_str(said),
+            Self::Unlisted(why) => {
+                write!(f, "the other computer can't tell which disks it has: {why}")
+            }
         }
     }
 }
@@ -696,6 +701,7 @@ impl Why {
             Self::Unclosed => plain(32),
             Self::NotMendable => plain(33),
             Self::OddTable => plain(34),
+            Self::Unlisted(why) => (35, why.clone(), 0),
         }
     }
 
@@ -735,6 +741,7 @@ impl Why {
             32 => Self::Unclosed,
             33 => Self::NotMendable,
             34 => Self::OddTable,
+            35 => Self::Unlisted(text),
             _ => return None,
         })
     }
