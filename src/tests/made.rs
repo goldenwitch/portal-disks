@@ -747,3 +747,19 @@ async fn a_table_that_makes_sense_as_it_is_is_read_so_whatever_else_it_could_be(
     }
     assert_eq!(numbered(&computer.only().await), [(1, 2048, 4096)]);
 }
+
+#[test]
+fn where_the_system_has_a_part_is_known() {
+    use crate::server::Computer as _;
+    let computer = Computer::new();
+    computer.disk("sda", 10, "x");
+    computer.part("sda", "sda1", MIB, "8:1");
+    computer.put("sys/block/sda/sda1/size", "4096\n");
+    let disks = Linux::at(computer.path()).disks().expect("read");
+    let parts: Vec<_> = disks[0]
+        .parts
+        .iter()
+        .map(|part| (part.number, part.start, part.length))
+        .collect();
+    assert_eq!(parts, [(1, MIB, 2 * MIB)]);
+}

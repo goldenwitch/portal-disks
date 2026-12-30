@@ -225,11 +225,11 @@ fn what_is_read_back_is_what_was_written() {
     let path = folder.path().join("disk");
     File::create(&path)
         .expect("made")
-        .set_len(MIB)
+        .set_len(17 * MIB)
         .expect("made");
-    let disk = Opened::to_change(&path, MIB).expect("opened");
+    let disk = Opened::to_change(&path, 17 * MIB).expect("opened");
     let bytes: Vec<u8> = (0..9000).map(|n| (n % 241) as u8).collect();
-    for at in [0, 512, 4096, 5000, MIB - 9000] {
+    for at in [0, 512, 4096, 5000, 16 * MIB + 4096, 17 * MIB - 9000] {
         disk.write_at(&bytes, at)
             .and_then(|()| disk.keep())
             .expect("written");
@@ -237,7 +237,7 @@ fn what_is_read_back_is_what_was_written() {
         disk.read_back(&mut back, at).expect("read");
         assert!(back == bytes, "{at}");
     }
-    assert!(disk.read_back(&mut [0; 512], MIB).is_err());
+    assert!(disk.read_back(&mut [0; 512], 17 * MIB).is_err());
 }
 
 #[test]

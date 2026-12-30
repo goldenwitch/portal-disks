@@ -168,8 +168,9 @@ impl Bench {
     /// Has the journal take only `records` more, begins `change`, and has the program end once it waits for the journal.
     async fn cut_after(&mut self, records: usize, change: Change) -> Name {
         *self.journal.left.lock().expect("unpoisoned") = Some(records);
-        let (name, _work, _feed) = self.start(change).await;
+        let (name, work, _feed) = self.start(change).await;
         while !self.journal.waited.load(Ordering::SeqCst) {
+            assert!(work.outcome.borrow().is_none(), "it ended first");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         self.restart();
@@ -828,6 +829,7 @@ async fn a_windows_that_is_asleep_keeps_its_disk_until_its_sleep_is_discarded() 
         .success()
     );
     write(&bench.disk, 2 * MIB, &fs::read(&part).expect("read"));
+    let asleep = bench.image();
 
     let resize = || Change::Resize {
         number: 1,
@@ -846,6 +848,35 @@ async fn a_windows_that_is_asleep_keeps_its_disk_until_its_sleep_is_discarded() 
     );
     assert!(matches!(bench.make(resize()).await, Outcome::Done { .. }));
     assert!(bench.has_file(Format::Ntfs, (2 * MIB, 40 * MIB)));
+
+    // Another part beside it is kept from every change, and what it sleeps on can be erased.
+    let beside = || {
+        write(&bench.disk, 0, &asleep);
+        put_file(Format::Ntfs, &bench.disk, 65 * MIB, 10);
+        assert!(
+            tool("sgdisk", &["-n", "2:133120:153599", text(&bench.disk)])
+                .status
+                .success()
+        );
+    };
+    let format = |number| Change::Format {
+        number: Some(number),
+        format: Some(Format::Fat),
+        name: String::new(),
+    };
+    beside();
+    for change in [
+        format(2),
+        Change::Delete { number: 2 },
+        Change::Discard { number: 2 },
+    ] {
+        assert_eq!(bench.make(change).await, Outcome::NotDone(Why::Asleep));
+    }
+    for change in [format(1), Change::Delete { number: 1 }] {
+        beside();
+        assert_eq!(bench.make(change).await, DONE);
+        assert_eq!(bench.make(format(2)).await, DONE);
+    }
 }
 
 /// The kernel's own devices, for which this has to be root: `cargo test -- --ignored`, as root.
@@ -901,7 +932,15 @@ async fn a_disk_of_the_systems_own_is_changed_and_mounted() {
     fs::create_dir(&mount).expect("made");
     let mounted = |number: u64, then: &dyn Fn(&Path)| {
         let part = format!("{device}p{number}");
-        let done = tool("mount", &[&part, text(&mount)]);
+        // Where udev runs, it reads the disk again once it was changed, and the part's device is gone for a moment.
+        let mut done = tool("mount", &[&part, text(&mount)]);
+        for _ in 0..50 {
+            if done.status.success() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            done = tool("mount", &[&part, text(&mount)]);
+        }
         assert!(
             done.status.success(),
             "{}",
@@ -1202,6 +1241,7 @@ async fn a_change_waits_for_the_journal_that_it_was_begun_in() {
     *bench.journal.left.lock().expect("unpoisoned") = Some(1);
     let (_, work, _feed) = bench.start(make(2, 30, None)).await;
     while !bench.journal.waited.load(Ordering::SeqCst) {
+        assert!(work.outcome.borrow().is_none(), "it ended first");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     let other = Arc::new(Looked {
@@ -1236,6 +1276,7 @@ async fn nothing_is_gone_on_with_before_a_restart_and_one_that_waits_for_its_jou
     *bench.journal.left.lock().expect("unpoisoned") = Some(1);
     let (_, work, _feed) = bench.start(make(35, 2, None)).await;
     while !bench.journal.waited.load(Ordering::SeqCst) {
+        assert!(work.outcome.borrow().is_none(), "it ended first");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     bench.changer.attach(None);
@@ -1447,6 +1488,7 @@ async fn a_stop_ends_the_wait_for_a_journal_that_is_gone() {
     *bench.journal.left.lock().expect("unpoisoned") = Some(1);
     let (name, work, _feed) = bench.start(make(2, 30, None)).await;
     while !bench.journal.waited.load(Ordering::SeqCst) {
+        assert!(work.outcome.borrow().is_none(), "it ended first");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     work.stop();
@@ -1474,6 +1516,7 @@ async fn one_change_at_a_time_goes_on_with_a_disk() {
     bench.changer.attach(Some(other.clone()));
     let (_, work, _feed) = bench.start(make(30, 10, None)).await;
     while !other.waited.load(Ordering::SeqCst) {
+        assert!(work.outcome.borrow().is_none(), "it ended first");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     bench.changer.attach(Some(first));
@@ -1634,6 +1677,7 @@ async fn a_disk_image_that_lost_its_journal_can_be_stopped() {
         } => {}
         () = async {
             while !bench.journal.waited.load(Ordering::SeqCst) {
+                assert!(work.outcome.borrow().is_none(), "it ended first");
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         } => {}
@@ -1796,4 +1840,24 @@ async fn a_disk_image_with_something_missing_in_it_is_not_written() {
     feed_from(&sender, 300_001, &image[300_001..]).await;
     assert_eq!(ended(&work).await, Outcome::NotDone(Why::OtherImage));
     assert!(bench.image() == before);
+}
+
+#[tokio::test]
+async fn a_disk_image_can_fill_the_disk() {
+    let mut image = system(45);
+    image.resize(48 * MIB as usize, 3);
+    let bench = Bench::new(48);
+    let whole = Change::Image {
+        number: None,
+        length: None,
+        mark: Vec::new(),
+    };
+    let (_, work, sender) = bench.start(whole).await;
+    feed(&sender, &image).await;
+    sender
+        .send(Fed::All(0, image.len() as u64))
+        .await
+        .expect("taken");
+    assert_eq!(ended(&work).await, DONE);
+    assert!(bench.image() == image);
 }
