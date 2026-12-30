@@ -123,7 +123,8 @@ impl FolderJournal {
     fn alone(&self) -> io::Result<File> {
         let lock = File::options()
             .create(true)
-            .append(true)
+            .truncate(false)
+            .write(true)
             .open(self.folder.join("lock"))?;
         lock.lock()?;
         Ok(lock)
