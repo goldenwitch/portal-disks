@@ -12,22 +12,16 @@ computer that won't start.
 ## What it does
 
 - **[See the disks](docs/see-the-disks.md):** their partitions, what is on them, how much is free, and what has them in
-  use. Nothing is written to a disk.
-- **[Change the disks](docs/change-the-disks.md):** make, delete, resize and format partitions, give a disk an empty
-  table, and write a disk image. A change that was cut off can be finished, and some can be reversed.
+  use.
+- **[Change the disks](docs/change-the-disks.md):** make, delete and format partitions, resize those with NTFS or ext,
+  give a disk an empty table, and write a disk image. A change that was cut off can be finished, and some can be
+  reversed.
 
 The computer with the disks runs Linux, and the program there is root. The other runs Linux or Windows.
 
-## What it does not do
-
-- **It doesn't choose who may change a disk.** With a journal attached, whoever is at the other side of the session can
-  change each disk that isn't in use. The application decides whom it connects, and [which disks it
-  protects](docs/change-the-disks.md#set-up-the-server).
-- **It doesn't wipe.** Deleting a partition, or giving a disk an empty table, leaves most of what was there on the disk,
-  where others can recover it.
-- It doesn't undo a change that is done.
-- It resizes NTFS and ext filesystems, and no others. It can erase encrypted, RAID and LVM partitions, and not resize
-  them.
+Whoever is at the other side can change any disk that isn't in use, but for those that the application
+[protects](docs/change-the-disks.md#set-up-the-server). What was on a deleted partition or an emptied disk can still be
+recovered from it.
 
 ## Try it
 
@@ -39,8 +33,8 @@ cd portal-disks
 cargo test
 ```
 
-The tests change disks that are files or in memory, and none of your computer's own. On Linux, the clone has to be on a
-disk, and not in memory or in a container's own layer, where a journal can't be kept.
+The tests change disks that are files or in memory. On Linux they keep journals in the clone, so it has to be on a disk:
+a folder in memory, or in a container's own layer, is refused.
 
 To use the library in an application of your own, start from [See the disks](docs/see-the-disks.md#set-up). To change a
 disk that is a file, use [`Server::with_loops`](docs/change-the-disks.md).
