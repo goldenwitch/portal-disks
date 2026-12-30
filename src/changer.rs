@@ -6,12 +6,12 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
 use crate::change::{Change, CutOff, Fields, Outcome, Target, Why, field};
-use crate::disk::{Disk, Has, Holds, Part};
+use crate::disk::{Disk, Has, Holds, Part, Use};
 use crate::edit::Gpt;
 use crate::engine::{
     self, Device, Erasing, Far, Piece, Record, STRETCH, State, Step, Stopped, Way, tell,
@@ -24,6 +24,9 @@ use crate::view::{BLOCK, Failed, InUse, View};
 use crate::{Format, holds, table};
 
 const MIB: u64 = 1 << 20;
+
+/// How long something that has a disk in use can take to leave it, before a change is refused.
+const PASSING: Duration = Duration::from_secs(2);
 
 /// How long to wait before a journal that can't be reached is tried again.
 const AGAIN: Duration = Duration::from_millis(200);
@@ -471,7 +474,10 @@ impl Changer {
             changer.settle(name, &own, || {
                 // It is read again now that no one else goes on with it: it can have been over meanwhile.
                 let went = match changer.state(name) {
-                    Ok(Some(state)) => changer.resume(name, &own, state, way),
+                    Ok(Some(state)) => {
+                        // What is in the way is found before anything is written.
+                        unless_passing(&own, || changer.resume(name, &own, state.clone(), way))
+                    }
                     Ok(None) => Err(Why::Stopped),
                     Err(why) => Err(why),
                 };
@@ -756,7 +762,7 @@ impl Changer {
         }
         let claimed = self.computer.claim(&found.name, start);
         claimed.map_err(|error| match error.kind() {
-            io::ErrorKind::ResourceBusy => Why::InUse(crate::Use::Held),
+            io::ErrorKind::ResourceBusy => Why::InUse(Use::Held),
             _ => disk_failed(&error),
         })
     }
@@ -792,7 +798,8 @@ impl Changer {
             return Outcome::NotDone(why);
         }
         let Work { target, change, .. } = work;
-        let went = self.find(target, work).and_then(|found| {
+        let went = unless_passing(work, || {
+            let found = self.find(target, work)?;
             if found.listed.etag != target.etag {
                 return Err(Why::Changed);
             }
@@ -1310,7 +1317,7 @@ impl Changer {
                 .listed
                 .uses
                 .iter()
-                .filter(|by| whole || !matches!(by, crate::Use::Open(_))),
+                .filter(|by| whole || !matches!(by, Use::Open(_))),
         );
         if let Some(by) = uses.first() {
             return Err(Why::InUse((*by).clone()));
@@ -1393,17 +1400,18 @@ impl Changer {
         let _ranged = self.ranging(work);
         self.wait_for_ranges(work)?;
         let (target, number) = (&work.target, number_of(&work.change).ok_or(Why::NoPart)?);
-        let found = self.find(target, work)?;
-        if found.listed.etag != target.etag {
-            return Err(Why::Changed);
-        }
+        let (found, _claimed) = unless_passing(work, || {
+            let found = self.find(target, work)?;
+            if found.listed.etag != target.etag {
+                return Err(Why::Changed);
+            }
+            let length = found.listed.part(number).ok_or(Why::NoPart)?.length;
+            // No name is this one's.
+            let same = Change::Resize { number, length };
+            let claimed = self.check(Name::new(), &found, &same, work)?;
+            Ok((found, claimed))
+        })?;
         let part = found.listed.part(number).ok_or(Why::NoPart)?;
-        let same = Change::Resize {
-            number,
-            length: part.length,
-        };
-        // No name is this one's.
-        let _claimed = self.check(Name::new(), &found, &same, work)?;
         let kind = format_of(part).ok_or(Why::NotResizable)?;
         let view = self.view(&found, (part.start, part.length), InUse::all())?;
         kind.check(&view.file(), &work.stop)
@@ -1419,6 +1427,23 @@ impl Changer {
             least.next_multiple_of(MIB).min(part.length),
             part.length + after,
         ))
+    }
+}
+
+/// Tries again for a moment where a program has the disk open, or something has it that isn't named. After each change, the system's own look at
+/// what is there now, and leave it.
+fn unless_passing<T>(work: &Work, tries: impl Fn() -> Result<T, Why>) -> Result<T, Why> {
+    let until = Instant::now() + PASSING;
+    loop {
+        let went = tries();
+        let can_pass = matches!(&went, Err(Why::InUse(Use::Open(_) | Use::Held)));
+        if !can_pass || Instant::now() >= until {
+            return went;
+        }
+        if work.is_stopped() {
+            return Err(Why::Stopped);
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

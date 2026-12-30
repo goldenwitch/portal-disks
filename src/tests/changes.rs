@@ -2912,3 +2912,61 @@ async fn a_change_that_is_over_is_not_left_out_where_the_journal_fails_for_a_mom
     let left = bench.changer.left_over().expect("read");
     assert_eq!((left.len(), left[0].0, &left[0].3), (1, name, &DONE));
 }
+
+#[tokio::test]
+async fn what_looks_at_a_disk_for_a_moment_is_waited_out() {
+    let mut bench = Bench::new(40);
+    let claims = Arc::new(Claims {
+        linux: Linux::at(bench.computer.path()),
+        claimed: Mutex::default(),
+        is_taken: AtomicBool::new(false),
+        panics: AtomicBool::new(false),
+        says_nothing: AtomicBool::new(false),
+        is_slow: AtomicBool::new(false),
+        fails: AtomicBool::new(false),
+    });
+    let kept = bench.kept.path().to_owned();
+    bench.changer = Arc::new(Changer::new(
+        claims.clone(),
+        Arc::new(|_, _| None),
+        256 * MIB,
+        kept,
+    ));
+    bench.changer.attach(Some(bench.journal.clone()));
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    let moment = std::time::Duration::from_millis(300);
+    // As udev has a new part, or as it is where a change is gone on with.
+    claims.is_taken.store(true, Ordering::SeqCst);
+    let (_, work, _feed) = bench.start(format(Some(1), None)).await;
+    tokio::time::sleep(moment).await;
+    assert!(work.outcome.borrow().is_none());
+    claims.is_taken.store(false, Ordering::SeqCst);
+    assert_eq!(ended(&work).await, DONE);
+    let name = bench
+        .cut_in_the_last_step(Change::Delete { number: 1 })
+        .await;
+    let kept = bench.kept.path().to_owned();
+    bench.changer = Arc::new(Changer::new(
+        claims.clone(),
+        Arc::new(|_, _| None),
+        256 * MIB,
+        kept,
+    ));
+    bench.changer.attach(Some(bench.journal.clone()));
+    claims.is_taken.store(true, Ordering::SeqCst);
+    bench.computer.part("sda", "sda1", 2 * MIB, "8:1");
+    let work = bench.changer.go_on(name, Way::Finish).expect("goes on");
+    tokio::time::sleep(moment).await;
+    assert!(work.outcome.borrow().is_none());
+    claims.is_taken.store(false, Ordering::SeqCst);
+    assert_eq!(ended(&work).await, DONE);
+    // What stays is refused, and one that waits can be stopped.
+    claims.is_taken.store(true, Ordering::SeqCst);
+    let (_, work, _feed) = bench.start(format(None, None)).await;
+    tokio::time::sleep(moment).await;
+    work.stop();
+    let stopped = tokio::time::timeout(moment, ended(&work)).await;
+    assert_eq!(stopped, Ok(Outcome::NotDone(Why::Stopped)));
+    let held = Outcome::NotDone(Why::InUse(Use::Held));
+    assert_eq!(bench.make(format(None, None)).await, held);
+}

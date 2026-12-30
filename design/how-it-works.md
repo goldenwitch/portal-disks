@@ -86,7 +86,8 @@ The server checks these before it begins, and says which it was:
 - **It isn't the disk that the person saw:** its etag isn't the one that came with the request.
 - **It is in use:** what the change touches is mounted, is swap, has another device built on it, or is open in a
   program. The server names which. A RAID or LVM that the server runs has to be stopped there first. Another part of
-  the disk can be in use, unless the change is to the whole disk.
+  the disk can be in use, unless the change is to the whole disk. A program that merely has it open can be the
+  server's own system, which looks at a disk after each change, so the server gives it two seconds to leave.
 - **It is protected:** the server's application says, for each disk and each part, whether it may be changed, and if
   not why. Protecting a disk protects all that is on it, and a disk with a protected part can't be changed as a whole.
   The server asks again before it finishes or reverses a change.
