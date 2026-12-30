@@ -112,7 +112,7 @@ What a disk or a part `holds` is told by the marks that each kind of thing has:
 
 | | |
 | --- | --- |
-| `Filesystem` | `ntfs`, `fat`, `exfat`, `ext2`, `ext3`, `ext4`, `xfs`, `btrfs`, `iso9660` or `vmfs`. Its name isn't told for NTFS and exFAT. How much is used is told for ext that isn't mounted and was closed properly, and for Btrfs that is on one disk. `asleep` says whether a Windows left its memory there, to go on from. It is none where the server can't tell: of NTFS without `ntfs-3g.probe` or `/dev/fuse`, and of ext that wasn't closed properly, which a Linux that sleeps in a file can have in use. |
+| `Filesystem` | `ntfs`, `fat`, `exfat`, `ext2`, `ext3`, `ext4`, `xfs`, `btrfs`, `iso9660` or `vmfs`. Its name isn't told for NTFS and exFAT. How much is used is told for ext that isn't mounted and was closed properly, and for Btrfs that is on one disk. `asleep` says whether a Windows left its memory there, to go on from. It is none where the server can't tell: of NTFS without `ntfs-3g.probe` or `/dev/fuse`, of Btrfs and XFS, and of ext that wasn't closed properly, which a Linux that sleeps in a file can have in use. |
 | `Swap` | Linux's. `asleep` says that a Linux left its memory there, to go on from. |
 | `Encrypted` | `luks` or `bitlocker`. |
 | `Member` | Part of a `raid`, of Linux's own kind, or of an `lvm`. Where the whole disk also has the mark of one, or of an encryption, the disk's `also` says so beside its parts. An old mark can be left from before the disk was divided, so a person has to decide which counts. |

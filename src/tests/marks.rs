@@ -25,7 +25,7 @@ fn named(kind: &str, name: &str, used: Option<u64>) -> Holds {
         kind: kind.to_owned(),
         name: name.to_owned(),
         used,
-        asleep: (!matches!(kind, "ntfs")).then_some(false),
+        asleep: (!matches!(kind, "ntfs" | "btrfs" | "xfs")).then_some(false),
     }
 }
 

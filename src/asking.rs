@@ -12,6 +12,7 @@ use contracts_behaviors::{ConversationId, Failed, Refusal, Session};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
+use crate::bytes::u64_at;
 use crate::change::{Change, CutOff, Outcome, Target, Why};
 use crate::client::{Client, ClientKinds, shown};
 use crate::disk::Use;
@@ -263,9 +264,7 @@ impl Heard {
                     None
                 }
                 Next::Received(change::Received::Has(it)) => {
-                    let is_next = there.last().is_none_or(|(end, _)| *end < it.end) && it.end > 0;
-                    if is_next && there.len() < STRETCHES {
-                        there.push((it.end, it.digest));
+                    if unpacked(&mut there, &it.stretches) {
                         continue;
                     }
                     is_followed = false;
@@ -289,6 +288,21 @@ impl Heard {
             }
         }
     }
+}
+
+/// Takes in stretches as `disks.contract` lays them out, and says whether they make sense after those before.
+pub(crate) fn unpacked(there: &mut Vec<(u64, [u8; 32])>, stretches: &[u8]) -> bool {
+    let mut last = there.last().map_or(0, |(end, _)| *end);
+    let (stretches, rest) = stretches.as_chunks::<40>();
+    for stretch in stretches {
+        let end = u64_at(stretch, 0);
+        if end <= last || there.len() == STRETCHES {
+            return false;
+        }
+        there.push((end, std::array::from_fn(|n| stretch[8 + n])));
+        last = end;
+    }
+    rest.is_empty()
 }
 
 fn outcome(last: change::Received) -> Result<Outcome, NotAnswered> {

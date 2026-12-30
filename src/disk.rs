@@ -85,8 +85,8 @@ pub enum Holds {
         name: String,
         /// In bytes, where the server can tell.
         used: Option<u64>,
-        /// Whether a system is asleep on it, that is, left its memory there to go on from; none if the server can't tell. It can't of an ext
-        /// filesystem that wasn't closed properly.
+        /// Whether a system is asleep on it, that is, left its memory there to go on from; none if the server can't tell. It can't of Btrfs
+        /// and XFS, and of an ext filesystem that wasn't closed properly.
         asleep: Option<bool>,
     },
     /// Linux's swap. A system that is asleep left its memory there, to go on from.

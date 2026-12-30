@@ -54,13 +54,13 @@ cancel range client 0
 # isn't begun again; one of another change is refused. Resume goes on with one that was cut off: finish says whether to its end or back. Await
 # asks for one that is under way or over.
 #
-# Far says how many bytes are done and of how many, which is 0 if that isn't known. Wants says that the server wants a disk image. Before that, Has gives the SHA-256 of each stretch
-# of it that is there already, from where the last one ended to this place. The client compares them with what it has, and opens an
+# Far says how many bytes are done and of how many, which is 0 if that isn't known. Wants says that the server wants a disk image. Before that, Has gives the stretches
+# of it that are there already, one after another: where each ends, as 8 bytes with the lowest first, and the 32 of its SHA-256. The client compares them with what it has, and opens an
 # image for the rest. Then it says what came of the change. CutOff says how much of a disk image is there, and how much was written over
 # at most. NoChange says that the server knows none by that name.
 kind change = client:Make(name exact 16, target bytes 1024, change bytes 1024) changing
             / client:Resume(name exact 16, finish bool) changing / client:Await(name exact 16) changing
-changing = server:Far(done u64, of u64) changing / server:Has(end u64, digest exact 32) changing / server:Wants changing
+changing = server:Far(done u64, of u64) changing / server:Has(stretches bytes 65536) changing / server:Wants changing
          / server:Done(windows_checks bool, restart bool) / server:NotDone(why u64, text text 4096, at u64)
          / server:NotKnown(why u64, text text 4096, at u64)
          / server:CutOff(reversible bool, written u64, most u64, why u64, text text 4096, at u64) / server:NoChange

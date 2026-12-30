@@ -895,6 +895,38 @@ async fn a_windows_that_is_asleep_keeps_its_disk_until_its_sleep_is_discarded() 
     assert!(matches!(bench.make(resize()).await, Outcome::Done { .. }));
     assert!(bench.has_file(Format::Ntfs, (2 * MIB, 40 * MIB)));
 
+    // One that is mounted, as a desktop does by itself, sleeps all the same.
+    let mounted = Bench::new(80);
+    write(&mounted.disk, 0, &asleep);
+    mounted.computer.part("sda", "sda1", 2 * MIB, "8:1");
+    mounted.computer.put(
+        "proc/self/mountinfo",
+        "1 1 8:1 / /mnt ro - fuseblk /dev/sda1 ro\n",
+    );
+    assert_eq!(
+        mounted.make(make(70, 5, None)).await,
+        Outcome::NotDone(Why::Asleep)
+    );
+    // The server's application sees what a listing shows, and can protect it.
+    let guarded = Bench::with(80, |_, part| {
+        let is_asleep = part.is_some_and(|part| part.holds.is_asleep());
+        is_asleep.then(|| "it sleeps".to_owned())
+    });
+    write(&guarded.disk, 0, &asleep);
+    for change in [
+        Change::Discard { number: 1 },
+        Change::Delete { number: 1 },
+        Change::Format {
+            number: None,
+            format: None,
+            name: String::new(),
+        },
+    ] {
+        let protected = Outcome::NotDone(Why::Protected("it sleeps".to_owned()));
+        assert_eq!(guarded.make(change).await, protected);
+    }
+    assert!(guarded.image() == asleep);
+
     // Another part beside it is kept from every change, and what it sleeps on can be erased.
     let beside = || {
         write(&bench.disk, 0, &asleep);
@@ -2536,4 +2568,38 @@ async fn a_name_is_one_changes_only() {
     let work = begin(&bench, &target, make(2, 10, None)).expect("the same");
     assert_eq!(ended(&work).await, DONE);
     assert!(bench.image() == made);
+}
+
+#[tokio::test]
+async fn a_disk_image_of_which_nothing_is_right_is_wanted_as_a_whole() {
+    let image = system(45);
+    let bench = Bench::new(80);
+    let whole = Change::Image {
+        number: None,
+        length: None,
+        mark: Vec::new(),
+    };
+    let (name, work, sender) = bench.start(whole).await;
+    feed(&sender, &image[..36 * MIB as usize]).await;
+    sender.send(Fed::Gone).await.expect("taken");
+    assert!(matches!(ended(&work).await, Outcome::CutOff(_)));
+    // As where the first stretch wasn't read back as it was written.
+    let nothing = <sha2::Sha256 as sha2::Digest>::digest([]).into();
+    let record = crate::engine::Record::Safe(0, nothing).to_bytes();
+    bench.journal.add(name, &record).expect("added");
+    let work = bench.changer.go_on(name, Way::Finish).expect("goes on");
+    let mut wants = work.wants.subscribe();
+    let there = wants
+        .wait_for(Option::is_some)
+        .await
+        .expect("wanted")
+        .clone();
+    assert_eq!(there.expect("some").len(), 0);
+    feed(&work.feed, &image).await;
+    work.feed
+        .send(Fed::All(image.len() as u64))
+        .await
+        .expect("taken");
+    assert_eq!(ended(&work).await, DONE);
+    assert!(bench.image()[..image.len()] == image);
 }

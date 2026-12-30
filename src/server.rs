@@ -113,10 +113,10 @@ impl Disk {
     }
 }
 
-/// A disk as a listing has it, but for whether a Windows is asleep on it.
-pub(crate) fn listed(computer: &dyn Computer, known: Known) -> Disk {
+/// A disk as a listing has it. Views of it are shown in `among`.
+pub(crate) fn listed(computer: &dyn Computer, known: Known, among: &Path) -> Disk {
     let unread = known.clone();
-    disk(look(computer, known, None).unwrap_or_else(|why| Looked::unread(unread, why)))
+    disk(look(computer, known, among).unwrap_or_else(|why| Looked::unread(unread, why)))
 }
 
 /// Lets clients see and change this computer's disks. One serves every session.
@@ -306,7 +306,7 @@ impl Server {
             let among = self.among.clone();
             let read = tokio::task::spawn_blocking(move || {
                 let _turn = turn;
-                look(&*computer, asked, Some(&among))
+                look(&*computer, asked, &among)
             });
             read.await
                 .unwrap_or_else(|_| Err("reading it failed".to_owned()))
@@ -359,7 +359,7 @@ fn hold(computer: &dyn Computer, known: &mut Known) {
 }
 
 /// A disk that is only looked at. What a tool writes to a view of it is held back, and goes nowhere.
-struct ReadOnly(Arc<dyn Bytes>);
+pub(crate) struct ReadOnly(pub(crate) Arc<dyn Bytes>);
 
 impl Bytes for ReadOnly {
     fn length(&self) -> u64 {
@@ -383,24 +383,21 @@ impl Device for ReadOnly {
 }
 
 /// Has the tool for it tell whether a Windows is asleep on an NTFS filesystem. A listing is good without it.
-fn wake(holds: &mut Holds, disk: &Arc<dyn Bytes>, place: (u64, u64), among: Option<&Path>) {
+fn wake(holds: &mut Holds, disk: &Arc<dyn Bytes>, place: (u64, u64), among: &Path) {
     let Holds::Filesystem { kind, asleep, .. } = holds else {
         return;
     };
-    if kind == "ntfs"
-        && let Some(among) = among
-    {
+    if kind == "ntfs" {
         let disk = Arc::new(ReadOnly(disk.clone()));
-        // The tool writes next to nothing.
-        let view = View::of(disk, place, InUse::all(), 16 << 20, among);
+        let view = View::of(disk, place, InUse::all(), MOST, among);
         *asleep = view
             .ok()
             .and_then(|view| Format::is_asleep(&view.file(), &AtomicBool::new(false)).ok());
     }
 }
 
-/// Reads what is on a disk. Whether a Windows is asleep there is found out by views in `among`, if there is one.
-fn look(computer: &dyn Computer, mut known: Known, among: Option<&Path>) -> Result<Looked, String> {
+/// Reads what is on a disk. Whether a Windows is asleep there is found out by views in `among`.
+fn look(computer: &dyn Computer, mut known: Known, among: &Path) -> Result<Looked, String> {
     hold(computer, &mut known);
     let why = |error: std::io::Error| words(&error);
     let whole: Arc<dyn Bytes> = computer.open(&known.name).map_err(why)?.into();

@@ -306,6 +306,13 @@ impl Reporter {
     }
 }
 
+/// The next stretches, as many as a message has room for, as `disks.contract` lays them out.
+pub(crate) fn packed(there: &mut VecDeque<(u64, [u8; 32])>) -> Vec<u8> {
+    let some = there.drain(..there.len().min(PIECE / 40));
+    let each = some.map(|(end, digest)| [&end.to_le_bytes()[..], &digest].concat());
+    each.flatten().collect()
+}
+
 fn find(changer: &Arc<Changer>, asked: change::ChangingFrom) -> ByName {
     use change::ChangingFrom as From;
     match asked {
@@ -363,8 +370,9 @@ impl Source<change::Changing> for Reporter {
                     .as_mut()
                     .filter(|_| !self.has_wanted && !work.is_fed())
                 {
-                    if let Some((end, digest)) = there.pop_front() {
-                        return Ok(disks::Has { end, digest }.into());
+                    let stretches = packed(there);
+                    if !stretches.is_empty() {
+                        return Ok(disks::Has { stretches }.into());
                     }
                     self.has_wanted = true;
                     return Ok(change::Changing::Wants);

@@ -145,8 +145,9 @@ fn filesystem(start: &[u8]) -> Option<Found> {
         kind: kind.to_owned(),
         name,
         used,
-        // Whether Windows is, its own tool has to tell.
-        asleep: (kind != "ntfs").then_some(false),
+        // Whether a Windows is, its own tool has to tell. A Linux can sleep in a file, or in what is encrypted, and have one of the others
+        // in use, which don't say whether they were closed.
+        asleep: (!matches!(kind, "ntfs" | "btrfs" | "xfs")).then_some(false),
     };
     let signed = start[510..512] == [0x55, 0xAA];
     if start[3..].starts_with(b"NTFS    ") {

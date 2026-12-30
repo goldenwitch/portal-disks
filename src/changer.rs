@@ -652,7 +652,7 @@ impl Changer {
             return Err(Why::Twins);
         }
         let name = known.name.clone();
-        let listed = listed(&*self.computer, known);
+        let listed = listed(&*self.computer, known, &self.among);
         let disk = self
             .computer
             .to_change(&name)
@@ -717,14 +717,15 @@ impl Changer {
                     );
                 let discarded =
                     Some(part.number) == number && matches!(change, Change::Discard { .. });
-                if erased || discarded || !part.uses.is_empty() {
+                if erased || discarded {
                     continue;
                 }
                 let view = self.view(found, (part.start, part.length), InUse::all())?;
-                if Format::is_asleep(&view.file(), &work.stop)
-                    .map_err(|refused| why(&view, refused))?
-                {
-                    return Err(Why::Asleep);
+                match Format::is_asleep(&view.file(), &work.stop) {
+                    Ok(true) => return Err(Why::Asleep),
+                    // One that is mounted to be written to isn't, and changes as it is looked at.
+                    Err(refused) if part.uses.is_empty() => return Err(why(&view, refused)),
+                    Ok(false) | Err(_) => {}
                 }
             }
         }

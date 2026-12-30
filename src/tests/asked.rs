@@ -486,3 +486,58 @@ fn a_change_goes_over_as_it_is_and_nothing_else_is_one() {
         None
     );
 }
+
+#[test]
+fn the_stretches_of_a_disk_image_go_over_in_few_messages() {
+    use crate::asking::unpacked;
+    use crate::serving::packed;
+    let all: Vec<_> = (1..=4000_u64).map(|n| (n << 24, [n as u8; 32])).collect();
+    let (mut left, mut came, mut messages) = (all.iter().copied().collect(), Vec::new(), 0);
+    loop {
+        let message = packed(&mut left);
+        if message.is_empty() {
+            break;
+        }
+        assert!(message.len() <= 65536 && unpacked(&mut came, &message));
+        messages += 1;
+    }
+    assert_eq!((messages, &came), (3, &all));
+    // One that ends where the last one did, or before it, and one that isn't whole.
+    let one = |end: u64| [&end.to_le_bytes()[..], &[7; 32]].concat();
+    for nonsense in [one(4000 << 24), one(5), one(5000 << 24)[..39].to_vec()] {
+        assert!(!unpacked(&mut came.clone(), &nonsense));
+    }
+    assert!(!unpacked(&mut Vec::new(), &one(0)) && unpacked(&mut Vec::new(), &one(1)));
+}
+
+#[test]
+fn a_sleep_is_discarded_where_there_is_one_or_a_windows_can_have_one() {
+    let discard = Change::Discard { number: 1 };
+    for (kind, asleep, allowed) in [
+        ("ntfs", Some(true), Ok(())),
+        ("ntfs", None, Ok(())),
+        ("ntfs", Some(false), Err(Why::NotAsleep)),
+        ("ext4", None, Err(Why::NotAsleep)),
+    ] {
+        let mut disk = divided(Table::Gpt);
+        let Has::Parts(_, spaces) = &mut disk.has else {
+            panic!("it has parts")
+        };
+        for space in spaces {
+            if let Space::Part(part) = space
+                && part.number == 1
+            {
+                part.holds = Holds::Filesystem {
+                    kind: kind.to_owned(),
+                    name: String::new(),
+                    used: None,
+                    asleep,
+                };
+            }
+        }
+        assert_eq!(disk.allows(&discard), allowed, "{kind} {asleep:?}");
+        // While a system is asleep there, nothing else of the disk is changed.
+        let other = disk.allows(&Change::Delete { number: 2 });
+        assert_eq!(other == Err(Why::Asleep), asleep == Some(true));
+    }
+}
