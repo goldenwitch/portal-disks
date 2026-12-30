@@ -2816,8 +2816,16 @@ async fn a_change_of_another_version_is_not_passed_over() {
         .expect("there");
     other[0][at + 4] = 4;
     let unread = [records.clone(), vec![vec![99]]].concat();
-    let unknown = || Why::Journal("it has a change that this version doesn't know".to_owned());
-    for kept in [other, unread] {
+    // One that a later version begins in a way of its own.
+    let later = vec![vec![99], records[1].clone()];
+    let said = format!("it has a change that this version doesn't know, by the name {name}");
+    let unknown = || Why::Journal(said.clone());
+    let over = [
+        other.clone(),
+        vec![crate::engine::Record::Done(Vec::new()).to_bytes()],
+    ]
+    .concat();
+    for kept in [other, unread, later] {
         bench.journal.erase(name).expect("erased");
         for record in &kept {
             bench.journal.add(name, record).expect("added");
@@ -2843,6 +2851,12 @@ async fn a_change_of_another_version_is_not_passed_over() {
         );
         assert!(bench.image() == before);
     }
+    // One that is over is in no one's way.
+    bench.journal.erase(name).expect("erased");
+    for record in &over {
+        bench.journal.add(name, record).expect("added");
+    }
+    assert_eq!(bench.changer.left_over().expect("read").len(), 0);
     // The person can give it up. A record that comes after that says nothing.
     bench.changer.forget(name).expect("forgotten");
     bench.journal.add(name, &records[1]).expect("added");

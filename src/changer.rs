@@ -532,11 +532,15 @@ impl Changer {
         let records = self.records(name)?;
         // As one that another version of the library began. What became of it isn't known, so it isn't passed over. A record that came late,
         // after those of its change were erased, says nothing.
-        let unknown = || Why::Journal("it has a change that this version doesn't know".to_owned());
+        let unknown = || {
+            let said =
+                format!("it has a change that this version doesn't know, by the name {name}");
+            Why::Journal(said)
+        };
         let Some(state) = State::of(&records) else {
-            let is_begun = records
-                .first()
-                .is_some_and(|record| Record::is_first(record));
+            let begins =
+                |record: &Vec<u8>| Record::is_first(record) || Record::from_bytes(record).is_none();
+            let is_begun = records.first().is_some_and(begins);
             return if is_begun { Err(unknown()) } else { Ok(None) };
         };
         // Without a word on it, the server's program ended.
@@ -546,7 +550,11 @@ impl Changer {
                 Some(Record::Stopped(why)) => Some(why_not(&why)),
                 _ => None,
             });
-        let (target, change) = of_asked(&state.clone().asked()).ok_or_else(unknown)?;
+        let Some((target, change)) = of_asked(&state.clone().asked()) else {
+            // One that is over keeps nothing from being changed.
+            let is_over = matches!(state, State::Done { .. } | State::NotDone { .. });
+            return if is_over { Ok(None) } else { Err(unknown()) };
+        };
         let cut = |reversible, far: Far| {
             let why = stopped.clone().unwrap_or(Why::Stopped);
             Outcome::CutOff(CutOff {
