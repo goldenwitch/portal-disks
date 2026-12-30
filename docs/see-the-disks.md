@@ -1,44 +1,48 @@
 <!-- SPDX-License-Identifier: BUSL-1.1 -->
 # See the disks
 
-A person sees which disks another computer has, how they are divided, what is on them and what has them in use. This
-says how an application gives them that, and what the library does on each computer. [The
-vocabulary](../design/vocabulary.md) defines the words.
+Your application shows a person which disks another computer has, how they are divided, what is on them, and what has
+them in use. The computer that has the disks is the **server**, and the one that the person is at is the **client**. A
+**part** is a partition. [The vocabulary](../design/vocabulary.md) has the other words.
 
-The server runs Linux, and the program has to be root there. The client can run Windows or Linux. A server's program
-is built and runs on Windows too, where a listing fails and says that it needs Linux, and no disk can be changed.
-Nothing is written to a disk.
+1. [Set up](#set-up) both sides: make Portal Disks' conversations part of your application's own.
+2. [On the server](#on-the-server), run the bindings of a `Server`.
+3. [On the client](#on-the-client), ask for the listing, and show each disk as it comes.
+
+A listing writes nothing to a disk.
 
 ## Set up
 
 The two applications talk in a [Portal
-Contracts](https://github.com/goldenwitch/portal-contracts/blob/main/docs/quick-start.md) contract of their own, and
-Portal Disks' conversations are part of it:
+Contracts](https://github.com/goldenwitch/portal-contracts/blob/main/docs/quick-start.md) contract of their own, which
+[includes](https://github.com/goldenwitch/portal-contracts/blob/main/docs/bindings.md#an-included-contract) that of
+Portal Disks:
 
-1. The application depends on `portal-disks`, by `portal-disks = { git =
-   "https://github.com/goldenwitch/portal-disks", branch = "main" }`, and on `contracts-behaviors` and
-   `contracts-build` from the same source as `portal-disks` does.
-2. Its contract includes Portal Disks', as `include disks <client> client`, where `<client>` is the side of its own
-   that the person is at. Its build says where that comes from, with `.include("disks", "::portal_disks::disks")`.
-3. It passes `server.bindings()` on the one side, and `Client::bindings(None)` on the other, with its own bindings. In
-   place of `None` it gives a journal, if it [changes disks](change-the-disks.md) and keeps the journal there. What
-   running the client's returns has a field to make the `Client` from.
+1. Depend on `portal-disks`, by `portal-disks = { git = "https://github.com/goldenwitch/portal-disks", branch = "main"
+   }`, and on `contracts-behaviors` and `contracts-build` from the same source as `portal-disks` does.
+2. In your contract, write `include disks <client> client`, where `<client>` is the side of your own that the person
+   is at. A contract with an `include` also needs a conversation of its own, which names both its sides. In your build
+   script, add `.include("disks", "::portal_disks::disks")`.
+3. In the field `disks` of your own bindings, put `server.bindings()` on the server, and `Client::bindings(None)` on
+   the client. `None` becomes a journal if the client [keeps one for the
+   server](change-the-disks.md#keep-the-journal-on-the-client).
+4. Running the bindings gives a `running`. On the client, make the client from it, by
+   `Client::new(running.disks.clone())`. On the server, `running.disks.clone()` is the `ServerKinds` that a journal at
+   the client needs. Have your functions return these, as the type of `running` itself is long to write. To drop
+   `running` ends nothing.
+5. Mint your application's community with the settings that `contracts_portal::session` gives for your whole contract.
+   They have the streams, up to 8 on each side for Portal Disks, and the room in the session's window that it needs.
 
-[Portal Contracts says more of
-this](https://github.com/goldenwitch/portal-contracts/blob/main/docs/bindings.md#an-included-contract).
+The server's program runs as root. For the whole of a listing it also needs `blockdev`, of `util-linux`, without which
+the listing can show what the system read of a disk earlier, and `/dev/fuse` and `ntfs-3g.probe`, of `ntfs-3g`, to see
+whether a Windows is asleep.
 
 ## On the server
 
 ```rust
-use portal_disks::{Server, ServerBindings};
-
-/// One server is for every session.
-fn serve(server: &Server) -> ServerBindings {
-    server.bindings()
-}
-
-let server = Server::new();
-let bindings = serve(&server);
+let server = portal_disks::Server::new();
+// For each session. One server is for all of them.
+let bindings = server.bindings();
 ```
 
 ## On the client
@@ -92,63 +96,70 @@ fn called(holds: &Holds) -> String {
 }
 ```
 
-- **`next` gives each disk as soon as the server has read it,** in no order. The server reads them all at once, so one
-  that is slow holds up no other. `whole` waits for all of them, and gives them in the order of their names.
-- **A listing isn't kept up to date.** The application asks again to see what has changed.
-- **One listing goes on at a time** in one session. The next waits until that one has ended or is dropped.
+- **`next` gives each disk as soon as the server has read it,** in no order, so a slow disk holds up no other. `whole`
+  waits for all of them, and gives them in the order of their names.
+- **A listing is of one moment.** Ask again to see what has changed.
+- **One listing goes on at a time** in a session. The next waits until that one has ended or is dropped.
 
 ## What is listed
 
-- **Every disk that has a device of its own.** What is built on others, such as a RAID that runs, isn't one. Nor is an
-  empty card reader, or a file that is used as a disk.
-- **`name` is what the server's system calls it now,** and can be another after a restart. A person knows a disk by
-  its model and serial, which are often printed on it, and by its size.
-- **Free space** is in whole MiB. The first and the last MiB of a disk aren't counted, since the table is there.
-- **An etag** is the same as long as the disk is divided in the same way, with the same filesystems. Files that
-  change, and what uses the disk, make no difference to it. It can't tell one thing that the library doesn't know from
-  another.
+- **Every disk that has a device of its own.** A RAID that runs, an empty card reader and a file that is used as a
+  disk aren't listed.
+- **Show the model, the serial and the size,** which are how a person knows a disk. The server changes neither of two
+  disks that have all three the same. `name` is what the server's system calls the disk now, and can be another disk's
+  after a restart.
+- **Free space** is in whole MiB, without the first and the last MiB of the disk, where the table is.
+- **The etag** stays the same while the disk is divided in the same way, with the same filesystems. The etag doesn't
+  tell of files that change, or of one unknown thing in place of another.
 
-What a disk or a part `holds` is told by the marks that each kind of thing has:
+### What a disk or a part holds
 
-| | |
+| `Holds` | What was found |
 | --- | --- |
-| `Filesystem` | `ntfs`, `fat`, `exfat`, `ext2`, `ext3`, `ext4`, `xfs`, `btrfs`, `iso9660` or `vmfs`. Its name isn't told for NTFS and exFAT. How much is used is told for ext that isn't mounted and was closed properly, and for Btrfs that is on one disk. `asleep` says whether a Windows left its memory there, to go on from. It is none where the server can't tell: of NTFS without `ntfs-3g.probe` or `/dev/fuse`, of Btrfs and XFS, and of ext that wasn't closed properly, which a Linux that sleeps in a file can have in use. |
-| `Swap` | Linux's. `asleep` says that a Linux left its memory there, to go on from. |
+| `Filesystem` | One of [these](#filesystems). |
+| `Swap` | Linux's swap. `asleep` says that a Linux left its memory there. |
 | `Encrypted` | `luks` or `bitlocker`. |
-| `Member` | Part of a `raid`, of Linux's own kind, or of an `lvm`. Where the whole disk also has the mark of one, or of an encryption, the disk's `also` says so beside its parts. An old mark can be left from before the disk was divided, so a person has to decide which counts. |
-| `CutOff` | A change to it was cut off, which has this name. |
-| `Empty` | The first two MiB of it and the last are zeros. What is between isn't looked at. |
-| `Unknown` | There is something, of no kind that the library knows. |
-| `Unread` | It couldn't be read, and why. The server waits 20 seconds for a disk. |
+| `Member` | One disk or part of a `raid`, of Linux's own kind, or of an `lvm`. |
+| `CutOff` | What a change left half done, by the change's name. Not every change leaves this mark: [`client.changes()`](change-the-disks.md#go-on-after-a-change-was-cut-off) has them all. |
+| `Empty` | Only zeros in the first two MiB and in the last one. There can be data in between, which isn't looked at. |
+| `Unknown` | Something of no kind that the library knows. |
+| `Unread` | Nothing: reading failed, as the text says, or took more than 20 seconds. |
 
-`Missized` says that the disk has a table for sectors of another size, as when it was moved out of a USB case. The
-server's system finds no parts on it.
+- **A disk that has parts can have `also`:** the mark of an encryption, a RAID or LVM on the disk as a whole. The mark
+  can be left from before the disk was divided, so a person has to decide which of the two counts.
+- **`Has::Missized`** is a disk whose table was made for sectors of another size, as when the disk was moved out of a
+  USB case. The server's system finds no parts on that disk.
+- **`protected`** says why the server's application lets no one change the disk or the part.
 
-What has a disk or a part in use is one of these, up to 16 for each:
+### Filesystems
 
-| | |
-| --- | --- |
-| `Mounted` | At this path. |
-| `Swap` | As swap. |
-| `Under` | Another device is built on it, such as an opened encryption. |
-| `Open` | This program has it open. |
-| `Held` | Something that the server can't name, such as a filesystem that is mounted for another container alone. |
+| `kind` | `name` | `used` | `asleep` |
+| --- | --- | --- | --- |
+| `ntfs` | | | ✓, with `/dev/fuse` and `ntfs-3g.probe`, if they tell within 5 seconds |
+| `ext2`, `ext3`, `ext4` | ✓ | unless its log has to be applied. Of an ext2, the count can be old. | `Some(false)` if it was closed properly |
+| `btrfs` | ✓ | if it is on one disk | |
+| `xfs` | ✓ | | |
+| `fat`, `iso9660` | ✓ | | `Some(false)` |
+| `exfat`, `vmfs` | | | `Some(false)` |
 
-What the server's own program has open isn't told, as the library can't tell it from what it opened itself.
+An empty cell is an empty `name`, or `None`: the server can't tell.
 
-`protected` says why the server's application lets no one change a disk or a part.
+**A system that is asleep** left its memory on the disk, to go on from there. Windows often does so at an ordinary
+shutdown. When the system wakes, it writes over what was changed meanwhile, so:
 
-`holds.is_asleep()` is true of a part that a system is asleep on. No change is made to the rest of that disk until the
-person has started that system, or agreed to discard its sleep by `Change::Discard`.
+- **`holds.is_asleep()` is true** of a part that has a Windows or a Linux asleep on it. That [stands in the way of
+  changes](change-the-disks.md#when-a-change-is-refused) to the rest of that disk.
+- **`asleep` is `None`** where a system can be asleep and the server can't tell, such as a Linux that sleeps in a
+  file. Nor can the server see one in what is `Encrypted` or a `Member`. Ask the person before they change such a
+  disk.
+
+### What has a disk or a part in use
+
+`uses` has up to 16 for each, such as `Mounted`, with the path. `Held` is something that the server can't name, such
+as a filesystem that is mounted for another container alone. What the server's own program has open isn't listed.
 
 ## When there is no list
 
-`list`, `next` and `whole` say why:
-
-| | |
-| --- | --- |
-| `Unlisted` | The server can't tell which disks it has, and says why. |
-| `Lost` | The session ended. |
-| `Fault` | The server's library sent something that this one doesn't take. |
-
-A connection that is lost for a while ends nothing: the listing goes on when Portal has it back.
+`list`, `next` and `whole` say why, as `NotListed`. It is `Unlisted` where the server can't tell which disks it has,
+as one without Linux can't. The disks that `next` gave before are good. A connection that is lost for a while ends
+nothing: the listing goes on when Portal has it back.

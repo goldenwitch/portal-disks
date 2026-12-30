@@ -6,12 +6,12 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
 use crate::change::{Change, CutOff, Fields, Outcome, Target, Why, field};
-use crate::disk::{Disk, Has, Holds, Part};
+use crate::disk::{Disk, Has, Holds, Part, Use};
 use crate::edit::Gpt;
 use crate::engine::{
     self, Device, Erasing, Far, Piece, Record, STRETCH, State, Step, Stopped, Way, tell,
@@ -24,6 +24,9 @@ use crate::view::{BLOCK, Failed, InUse, View};
 use crate::{Format, holds, table};
 
 const MIB: u64 = 1 << 20;
+
+/// How long something that has a disk in use can take to leave it, before a change is refused.
+const PASSING: Duration = Duration::from_secs(2);
 
 /// How long to wait before a journal that can't be reached is tried again.
 const AGAIN: Duration = Duration::from_millis(200);
@@ -471,7 +474,11 @@ impl Changer {
             changer.settle(name, &own, || {
                 // It is read again now that no one else goes on with it: it can have been over meanwhile.
                 let went = match changer.state(name) {
-                    Ok(Some(state)) => changer.resume(name, &own, state, way),
+                    Ok(Some(state)) => {
+                        // What is in the way is found before anything is written.
+                        changer
+                            .unless_passing(&own, || changer.resume(name, &own, state.clone(), way))
+                    }
                     Ok(None) => Err(Why::Stopped),
                     Err(why) => Err(why),
                 };
@@ -642,11 +649,7 @@ impl Changer {
     /// The one disk that is `target`, as it is now. `work` can be stopped meanwhile.
     fn find(&self, target: &Target, work: &Work) -> Result<Found, Why> {
         let known = self.computer.disks().map_err(Why::Unlisted)?;
-        let is_it = |known: &crate::server::Known| {
-            let (model, serial) = (known.model.as_str(), known.serial.as_str());
-            (model, serial, known.length) == (&target.model, &target.serial, target.length)
-        };
-        let mut same = known.into_iter().filter(is_it);
+        let mut same = known.into_iter().filter(|known| known.is(target));
         let known = same.next().ok_or(Why::Changed)?;
         if same.next().is_some() {
             return Err(Why::Twins);
@@ -662,6 +665,67 @@ impl Changer {
             .to_change(&name)
             .map_err(|error| disk_failed(&error))?;
         Ok(Found { name, listed, disk })
+    }
+
+    /// Tries again where a program has the disk open, or something that isn't named has it, once that has left it. The system itself looks at a disk
+    /// after each change.
+    pub(crate) fn unless_passing<T>(
+        &self,
+        work: &Work,
+        tries: impl Fn() -> Result<T, Why>,
+    ) -> Result<T, Why> {
+        let mut until = None;
+        loop {
+            let went = tries();
+            let Err(Why::InUse(by @ (Use::Open(_) | Use::Held))) = &went else {
+                return went;
+            };
+            // From when it was found in use, as a look at a slow disk can take longer than this.
+            let until = *until.get_or_insert_with(|| Instant::now() + PASSING);
+            if Instant::now() >= until {
+                return went;
+            }
+            // Each try can open the disk to write, and the system looks at it again when that is closed. So this only asks who has it.
+            loop {
+                if work.is_stopped() {
+                    return Err(Why::Stopped);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                if Instant::now() >= until || !self.is_used(&work.target, &work.change, by) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Whether `by` has something in use that a change to the disk that is `target` touches, as the system says without the disk being opened to
+    /// write.
+    pub(crate) fn is_used(&self, target: &Target, change: &Change, by: &Use) -> bool {
+        let whole = is_of_all(change);
+        let touches = |part: &crate::server::KnownPart| match change {
+            Change::Make { start, length, .. } => {
+                part.start < start.saturating_add(*length)
+                    && *start < part.start.saturating_add(part.length)
+            }
+            _ => whole || number_of(change) == Some(part.number),
+        };
+        let is_in = |mut known: crate::server::Known| {
+            crate::server::hold(&*self.computer, &mut known);
+            // A program that has the disk itself open is in the way of a change to all of it alone.
+            let of_disk = known
+                .uses
+                .iter()
+                .filter(|user| whole || !matches!(user, Use::Open(_)));
+            let parts = known.parts.iter().filter(|part| touches(part));
+            of_disk
+                .chain(parts.flat_map(|part| &part.uses))
+                .any(|user| user == by)
+        };
+        let known = self.computer.disks().unwrap_or_default();
+        known
+            .into_iter()
+            .filter(|known| known.is(target))
+            .any(is_in)
     }
 
     /// Checks all that can be in the way of a change to `found`, and has what it touches for itself until what this gives is dropped.
@@ -697,10 +761,7 @@ impl Changer {
         if left.filter(|left| left.0 != name).any(cut) || self.is_busy(name, listed) {
             return Err(Why::Busy);
         }
-        let whole = matches!(
-            change,
-            Change::Format { number: None, .. } | Change::Image { number: None, .. }
-        );
+        let whole = is_of_all(change);
         let number = number_of(change);
         let start = number
             .and_then(|number| listed.part(number))
@@ -740,7 +801,7 @@ impl Changer {
         }
         let claimed = self.computer.claim(&found.name, start);
         claimed.map_err(|error| match error.kind() {
-            io::ErrorKind::ResourceBusy => Why::InUse(crate::Use::Held),
+            io::ErrorKind::ResourceBusy => Why::InUse(Use::Held),
             _ => disk_failed(&error),
         })
     }
@@ -776,7 +837,8 @@ impl Changer {
             return Outcome::NotDone(why);
         }
         let Work { target, change, .. } = work;
-        let went = self.find(target, work).and_then(|found| {
+        let went = self.unless_passing(work, || {
+            let found = self.find(target, work)?;
             if found.listed.etag != target.etag {
                 return Err(Why::Changed);
             }
@@ -1163,6 +1225,11 @@ impl Changer {
             format
                 .would_make(&self.among, length, name, place, &work.stop)
                 .map_err(|refused| End::Not(refused.into()))?;
+            // The tool works on a view, which can't be shown everywhere, and holds back the first MiB.
+            drop(self.view(found, (from, length), InUse::all())?);
+            if self.most < engine::held(length) {
+                return Err(Why::TooMuch.into());
+            }
         }
         let until_stopped = Patient::new(self, Some(&work.stop));
         let begun = match far {
@@ -1241,10 +1308,7 @@ impl Changer {
         self.wait_for_ranges(work)?;
         let found = self.find(&work.target, work)?;
         self.is_protected(&found.listed, &work.change)?;
-        let whole = matches!(
-            work.change,
-            Change::Format { number: None, .. } | Change::Image { number: None, .. }
-        );
+        let whole = is_of_all(&work.change);
         // The table can have the part or not by now, or by another number, so it is known by where it is.
         let part = number_of(&work.change).and_then(|number| found.listed.part(number));
         let start = match (&state, &work.change) {
@@ -1289,7 +1353,7 @@ impl Changer {
                 .listed
                 .uses
                 .iter()
-                .filter(|by| whole || !matches!(by, crate::Use::Open(_))),
+                .filter(|by| whole || !matches!(by, Use::Open(_))),
         );
         if let Some(by) = uses.first() {
             return Err(Why::InUse((*by).clone()));
@@ -1372,17 +1436,18 @@ impl Changer {
         let _ranged = self.ranging(work);
         self.wait_for_ranges(work)?;
         let (target, number) = (&work.target, number_of(&work.change).ok_or(Why::NoPart)?);
-        let found = self.find(target, work)?;
-        if found.listed.etag != target.etag {
-            return Err(Why::Changed);
-        }
+        let (found, _claimed) = self.unless_passing(work, || {
+            let found = self.find(target, work)?;
+            if found.listed.etag != target.etag {
+                return Err(Why::Changed);
+            }
+            let length = found.listed.part(number).ok_or(Why::NoPart)?.length;
+            // No name is this one's.
+            let same = Change::Resize { number, length };
+            let claimed = self.check(Name::new(), &found, &same, work)?;
+            Ok((found, claimed))
+        })?;
         let part = found.listed.part(number).ok_or(Why::NoPart)?;
-        let same = Change::Resize {
-            number,
-            length: part.length,
-        };
-        // No name is this one's.
-        let _claimed = self.check(Name::new(), &found, &same, work)?;
         let kind = format_of(part).ok_or(Why::NotResizable)?;
         let view = self.view(&found, (part.start, part.length), InUse::all())?;
         kind.check(&view.file(), &work.stop)
@@ -1407,6 +1472,14 @@ fn why(view: &View, refused: Refused) -> Why {
         Refused::Failed(_) => view.failed().map_or_else(|| refused.into(), Why::from),
         other => other.into(),
     }
+}
+
+/// Whether it is a change to the whole disk.
+fn is_of_all(change: &Change) -> bool {
+    matches!(
+        change,
+        Change::Format { number: None, .. } | Change::Image { number: None, .. }
+    )
 }
 
 fn number_of(change: &Change) -> Option<u64> {
