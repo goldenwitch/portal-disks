@@ -3100,3 +3100,51 @@ async fn a_disk_that_is_slow_to_look_at_is_waited_for_as_well() {
     // No one has it by then, so it isn't waited for any longer.
     assert!(began.elapsed() < std::time::Duration::from_millis(3500));
 }
+
+#[tokio::test]
+async fn only_what_a_change_touches_is_waited_for() {
+    let bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 10, None)).await, DONE);
+    assert_eq!(bench.make(make(12, 10, None)).await, DONE);
+    let target = bench.disk().await.target();
+    for (number, start) in [(1, 2 * MIB), (2, 12 * MIB)] {
+        let name = format!("sda{number}");
+        bench
+            .computer
+            .part("sda", &name, start, &format!("8:{number}"));
+        let at = format!("sys/block/sda/{name}");
+        bench
+            .computer
+            .put(&format!("{at}/partition"), format!("{number}\n"));
+        bench
+            .computer
+            .put(&format!("{at}/size"), format!("{}\n", 10 * MIB / 512));
+    }
+    bench.computer.put("proc/77/comm", "dd\n");
+    fs::create_dir_all(bench.computer.path().join("proc/77/fd")).expect("made");
+    let open = bench.computer.path().join("proc/77/fd/3");
+    let dd = Use::Open("dd".to_owned());
+    let delete = |number| Change::Delete { number };
+    // What dd has open, and whether that is in the way of deleting each part, of making one behind both and
+    // one where each is, and of a change to the whole disk.
+    for (device, waits) in [
+        ("/dev/sda", [false, false, false, false, false, true]),
+        ("/dev/sda1", [true, false, false, false, true, true]),
+        ("/dev/sda2", [false, true, false, true, false, true]),
+    ] {
+        std::os::unix::fs::symlink(device, &open).expect("linked");
+        let changes = [
+            delete(1),
+            delete(2),
+            make(22, 5, None),
+            make(12, 10, None),
+            make(2, 10, None),
+            format(None, None),
+        ];
+        let used = changes.map(|change| bench.changer.is_used(&target, &change, &dd));
+        assert_eq!(used, waits, "{device}");
+        let other = Use::Open("cat".to_owned());
+        assert!(!bench.changer.is_used(&target, &format(None, None), &other));
+        fs::remove_file(&open).expect("closed");
+    }
+}

@@ -707,24 +707,41 @@ impl Changer {
                     return Err(Why::Stopped);
                 }
                 std::thread::sleep(Duration::from_millis(100));
-                if Instant::now() >= until || !self.is_used(&work.target, by) {
+                if Instant::now() >= until || !self.is_used(&work.target, &work.change, by) {
                     break;
                 }
             }
         }
     }
 
-    /// Whether `by` has the disk that is `target` in use, or a part of it, as the system says without the disk being opened to write.
-    fn is_used(&self, target: &Target, by: &Use) -> bool {
+    /// Whether `by` has something in use that a change to the disk that is `target` touches, as the system says without the disk being opened to
+    /// write.
+    pub(crate) fn is_used(&self, target: &Target, change: &Change, by: &Use) -> bool {
+        let whole = is_of_all(change);
+        let touches = |part: &crate::server::KnownPart| match change {
+            Change::Make { start, length, .. } => {
+                part.start < start.saturating_add(*length)
+                    && *start < part.start.saturating_add(part.length)
+            }
+            _ => whole || number_of(change) == Some(part.number),
+        };
+        let is_in = |mut known: crate::server::Known| {
+            crate::server::hold(&*self.computer, &mut known);
+            // A program that has the disk itself open is in the way of a change to all of it alone.
+            let of_disk = known
+                .uses
+                .iter()
+                .filter(|user| whole || !matches!(user, Use::Open(_)));
+            let parts = known.parts.iter().filter(|part| touches(part));
+            of_disk
+                .chain(parts.flat_map(|part| &part.uses))
+                .any(|user| user == by)
+        };
         let known = self.computer.disks().unwrap_or_default();
         known
             .into_iter()
             .filter(|known| known.is(target))
-            .any(|mut known| {
-                crate::server::hold(&*self.computer, &mut known);
-                let of_parts = known.parts.iter().flat_map(|part| &part.uses);
-                known.uses.iter().chain(of_parts).any(|user| user == by)
-            })
+            .any(is_in)
     }
 
     /// Checks all that can be in the way of a change to `found`, and has what it touches for itself until what this gives is dropped.
@@ -760,10 +777,7 @@ impl Changer {
         if left.filter(|left| left.0 != name).any(cut) || self.is_busy(name, listed) {
             return Err(Why::Busy);
         }
-        let whole = matches!(
-            change,
-            Change::Format { number: None, .. } | Change::Image { number: None, .. }
-        );
+        let whole = is_of_all(change);
         let number = number_of(change);
         let start = number
             .and_then(|number| listed.part(number))
@@ -1310,10 +1324,7 @@ impl Changer {
         self.wait_for_ranges(work)?;
         let found = self.find(&work.target, work)?;
         self.is_protected(&found.listed, &work.change)?;
-        let whole = matches!(
-            work.change,
-            Change::Format { number: None, .. } | Change::Image { number: None, .. }
-        );
+        let whole = is_of_all(&work.change);
         // The table can have the part or not by now, or by another number, so it is known by where it is.
         let part = number_of(&work.change).and_then(|number| found.listed.part(number));
         let start = match (&state, &work.change) {
@@ -1477,6 +1488,14 @@ fn why(view: &View, refused: Refused) -> Why {
         Refused::Failed(_) => view.failed().map_or_else(|| refused.into(), Why::from),
         other => other.into(),
     }
+}
+
+/// Whether it is a change to the whole disk.
+fn is_of_all(change: &Change) -> bool {
+    matches!(
+        change,
+        Change::Format { number: None, .. } | Change::Image { number: None, .. }
+    )
 }
 
 fn number_of(change: &Change) -> Option<u64> {
