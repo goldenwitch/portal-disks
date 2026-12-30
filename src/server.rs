@@ -3,9 +3,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use contracts_behaviors::Failed;
 use contracts_behaviors::typed::{Answer, Source};
@@ -53,6 +53,9 @@ pub struct UnderWay {
 
 /// How long a disk has to be read. One that takes longer is listed as not read.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// How long it can take to find out whether a Windows is asleep on a disk. A listing is good without it, and says then that it can't tell.
+const TO_WAKE: Duration = Duration::from_secs(5);
 
 /// What the system says of a disk without reading it.
 #[derive(Clone, Debug, Default)]
@@ -113,10 +116,20 @@ impl Disk {
     }
 }
 
-/// A disk as a listing has it. Views of it are shown in `among`.
-pub(crate) fn listed(computer: &dyn Computer, known: Known, among: &Path) -> Disk {
+/// A disk as a listing has it. Views of it are shown in `among`. Once `stop` is set, it no longer finds out whether a Windows is asleep there.
+pub(crate) fn listed(
+    computer: &dyn Computer,
+    known: Known,
+    among: &Path,
+    stop: &AtomicBool,
+) -> Disk {
     let unread = known.clone();
-    disk(look(computer, known, among).unwrap_or_else(|why| Looked::unread(unread, why)))
+    let views = Views {
+        among,
+        stop,
+        until: None,
+    };
+    disk(look(computer, known, &views).unwrap_or_else(|why| Looked::unread(unread, why)))
 }
 
 /// Lets clients see and change this computer's disks. One serves every session.
@@ -306,7 +319,12 @@ impl Server {
             let among = self.among.clone();
             let read = tokio::task::spawn_blocking(move || {
                 let _turn = turn;
-                look(&*computer, asked, &among)
+                let views = Views {
+                    among: &among,
+                    stop: &AtomicBool::new(false),
+                    until: Some(Instant::now() + TO_WAKE),
+                };
+                look(&*computer, asked, &views)
             });
             read.await
                 .unwrap_or_else(|_| Err("reading it failed".to_owned()))
@@ -382,22 +400,47 @@ impl Device for ReadOnly {
     }
 }
 
-/// Has the tool for it tell whether a Windows is asleep on an NTFS filesystem. A listing is good without it.
-fn wake(holds: &mut Holds, disk: &Arc<dyn Bytes>, place: (u64, u64), among: &Path) {
-    let Holds::Filesystem { kind, asleep, .. } = holds else {
-        return;
-    };
-    if kind == "ntfs" {
+/// Where a disk is shown to a tool that is to tell whether a Windows is asleep there, and what ends the wait for it.
+struct Views<'a> {
+    among: &'a Path,
+    stop: &'a AtomicBool,
+    until: Option<Instant>,
+}
+
+impl Views<'_> {
+    /// Has the tool for it tell whether a Windows is asleep on an NTFS filesystem.
+    fn wake(&self, holds: &mut Holds, disk: &Arc<dyn Bytes>, place: (u64, u64)) {
+        let Holds::Filesystem { kind, asleep, .. } = holds else {
+            return;
+        };
+        if kind != "ntfs" {
+            return;
+        }
         let disk = Arc::new(ReadOnly(disk.clone()));
-        let view = View::of(disk, place, InUse::all(), MOST, among);
-        *asleep = view
-            .ok()
-            .and_then(|view| Format::is_asleep(&view.file(), &AtomicBool::new(false)).ok());
+        let Ok(view) = View::of(disk, place, InUse::all(), MOST, self.among) else {
+            return;
+        };
+        let ends = AtomicBool::new(false);
+        *asleep = std::thread::scope(|threads| {
+            let told = threads.spawn(|| Format::is_asleep(&view.file(), &ends).ok());
+            while !told.is_finished() {
+                let is_late = self.until.is_some_and(|until| Instant::now() >= until);
+                if is_late || self.stop.load(Ordering::Relaxed) {
+                    ends.store(true, Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            told.join().ok().flatten()
+        });
+        // The tool takes a disk that can't be read for one with nothing on it.
+        if view.failed().is_some() {
+            *asleep = None;
+        }
     }
 }
 
-/// Reads what is on a disk. Whether a Windows is asleep there is found out by views in `among`.
-fn look(computer: &dyn Computer, mut known: Known, among: &Path) -> Result<Looked, String> {
+/// Reads what is on a disk. Whether a Windows is asleep there is found out by `views`.
+fn look(computer: &dyn Computer, mut known: Known, views: &Views) -> Result<Looked, String> {
     hold(computer, &mut known);
     let why = |error: std::io::Error| words(&error);
     let whole: Arc<dyn Bytes> = computer.open(&known.name).map_err(why)?.into();
@@ -408,7 +451,7 @@ fn look(computer: &dyn Computer, mut known: Known, among: &Path) -> Result<Looke
         table::Table::Missized(sector, entries) => return Ok(missized(known, sector, &entries)),
         table::Table::None => {
             let (mut found, marks) = holds::read(disk).map_err(why)?;
-            wake(&mut found, &whole, (0, disk.length()), among);
+            views.wake(&mut found, &whole, (0, disk.length()));
             let has = Has::Whole(found);
             return Ok(Looked {
                 known,
@@ -440,7 +483,7 @@ fn look(computer: &dyn Computer, mut known: Known, among: &Path) -> Result<Looke
         let part = part_of(disk, &entry);
         let (mut found, ident) =
             holds::read(&part).unwrap_or_else(|error| (Holds::Unread(words(&error)), Vec::new()));
-        wake(&mut found, &whole, (part.start, part.length), among);
+        views.wake(&mut found, &whole, (part.start, part.length));
         marks.extend([entry.marks, ident].concat());
         let uses = known.parts.iter().find(|part| part.start == entry.start);
         let part = Part {

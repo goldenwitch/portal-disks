@@ -639,8 +639,8 @@ impl Changer {
         }
     }
 
-    /// The one disk that is `target`.
-    fn find(&self, target: &Target) -> Result<Found, Why> {
+    /// The one disk that is `target`, as it is now. `work` can be stopped meanwhile.
+    fn find(&self, target: &Target, work: &Work) -> Result<Found, Why> {
         let known = self.computer.disks().map_err(Why::Unlisted)?;
         let is_it = |known: &crate::server::Known| {
             let (model, serial) = (known.model.as_str(), known.serial.as_str());
@@ -652,7 +652,11 @@ impl Changer {
             return Err(Why::Twins);
         }
         let name = known.name.clone();
-        let listed = listed(&*self.computer, known, &self.among);
+        let listed = listed(&*self.computer, known, &self.among, &work.stop);
+        // Whether a system is asleep there can be missing from it then.
+        if work.is_stopped() {
+            return Err(Why::Stopped);
+        }
         let disk = self
             .computer
             .to_change(&name)
@@ -705,29 +709,15 @@ impl Changer {
         // Something can have written to it since it was looked at, and what the system remembers of the disk doesn't show what was
         // written to a part.
         found.disk.forget().map_err(|error| disk_failed(&error))?;
-        if self.find(&found.listed.target())?.listed.etag != listed.etag {
+        let now = self.find(&found.listed.target(), work)?.listed;
+        if now.etag != listed.etag {
             return Err(Why::Changed);
         }
-        if !whole {
-            for part in listed.parts().filter(|part| is_ntfs(part)) {
-                let erased = Some(part.number) == number
-                    && matches!(
-                        change,
-                        Change::Format { .. } | Change::Image { .. } | Change::Delete { .. }
-                    );
-                let discarded =
-                    Some(part.number) == number && matches!(change, Change::Discard { .. });
-                if erased || discarded {
-                    continue;
-                }
-                let view = self.view(found, (part.start, part.length), InUse::all())?;
-                match Format::is_asleep(&view.file(), &work.stop) {
-                    Ok(true) => return Err(Why::Asleep),
-                    // One that is mounted to be written to isn't, and changes as it is looked at.
-                    Err(refused) if part.uses.is_empty() => return Err(why(&view, refused)),
-                    Ok(false) | Err(_) => {}
-                }
-            }
+        // To discard a sleep touches nothing but its own part, and what is erased as a whole has no other.
+        let mut others = now.parts().filter(|part| Some(part.number) != number);
+        let is_awake = |part: &Part| !matches!(&part.holds, Holds::Filesystem { asleep, .. } if is_ntfs(part) && *asleep != Some(false));
+        if !whole && !matches!(change, Change::Discard { .. }) && !others.all(is_awake) {
+            return Err(Why::Unsure);
         }
         Ok(claimed)
     }
@@ -786,7 +776,7 @@ impl Changer {
             return Outcome::NotDone(why);
         }
         let Work { target, change, .. } = work;
-        let went = self.find(target).and_then(|found| {
+        let went = self.find(target, work).and_then(|found| {
             if found.listed.etag != target.etag {
                 return Err(Why::Changed);
             }
@@ -1249,7 +1239,7 @@ impl Changer {
 
     fn resume(&self, name: Name, work: &Work, state: State, way: Way) -> Result<Outcome, Why> {
         self.wait_for_ranges(work)?;
-        let found = self.find(&work.target)?;
+        let found = self.find(&work.target, work)?;
         self.is_protected(&found.listed, &work.change)?;
         let whole = matches!(
             work.change,
@@ -1382,7 +1372,7 @@ impl Changer {
         let _ranged = self.ranging(work);
         self.wait_for_ranges(work)?;
         let (target, number) = (&work.target, number_of(&work.change).ok_or(Why::NoPart)?);
-        let found = self.find(target)?;
+        let found = self.find(target, work)?;
         if found.listed.etag != target.etag {
             return Err(Why::Changed);
         }

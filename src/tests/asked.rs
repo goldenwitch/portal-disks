@@ -406,6 +406,7 @@ fn each_why_goes_over_as_it_is_and_is_in_words_of_its_own() {
         Why::Unlisted(said()),
         Why::OnlyPart,
         Why::OtherChange,
+        Why::Unsure,
     ]);
     let mut words: Vec<_> = whys.iter().map(ToString::to_string).collect();
     #[cfg(target_os = "linux")]

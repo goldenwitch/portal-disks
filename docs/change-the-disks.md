@@ -129,6 +129,8 @@ fn a_new_part(start: u64, length: u64) -> Change {
 - **Places and lengths** are in bytes. A part starts at a whole MiB, and its length is rounded down to one.
 - **`NotDone(Unclosed)`** is for an ext4 filesystem that wasn't closed properly. Once the person agrees, the
   application asks for `Change::Mend`, and then for the resize again.
+- **`NotDone(Asleep)`** says that a system is asleep on another part of the disk, and `NotDone(Unsure)` that a Windows
+  can be, which the server can't tell. A sleep can be discarded beside another one, so of two each can.
 - **`NotKnown`** says that the journal can't be read, or that the server itself failed. The application asks again by
   the same name once it can.
 - **A name is one change's.** Asked for again by its name, a change isn't made twice. Another change by the same name

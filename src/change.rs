@@ -193,11 +193,14 @@ impl Disk {
         if let Some(by) = self.uses.iter().find(holds_all) {
             return Err(Why::InUse(by.clone()));
         }
-        let asleep = |part: &&Part| part.holds.is_asleep();
-        let sleeper = self.parts().find(asleep).map(|part| part.number);
+        // There can be several, as where both Windows and Linux are.
+        let sleeps_beside = |number| {
+            let mut others = self.parts().filter(|part| Some(part.number) != number);
+            others.any(|part| part.holds.is_asleep())
+        };
         let number = match change {
             Change::Make { start, length, .. } => {
-                if sleeper.is_some() {
+                if sleeps_beside(None) {
                     return Err(Why::Asleep);
                 }
                 self.is_free(*start, *length)?;
@@ -220,7 +223,8 @@ impl Disk {
         if part.start < self.sector || self.overlapping(part.start, part.length).count() > 1 {
             return Err(Why::OddTable);
         }
-        if sleeper.is_some_and(|sleeper| sleeper != number) {
+        // To discard a sleep touches nothing but that part, or of two sleepers neither could be discarded.
+        if sleeps_beside(Some(number)) && !matches!(change, Change::Discard { .. }) {
             return Err(Why::Asleep);
         }
         let mbr = matches!(self.has, Has::Parts(Table::Mbr, _));
@@ -342,6 +346,8 @@ pub enum Why {
     TooLong,
     /// A system is asleep on the disk.
     Asleep,
+    /// A Windows can be asleep on the disk. The server can't tell, as without the tool for it.
+    Unsure,
     /// No system is asleep on that part.
     NotAsleep,
     /// Windows has to start and check the filesystem first.
@@ -421,6 +427,9 @@ impl fmt::Display for Why {
             Self::Asleep => f.write_str(
                 "a system is asleep on the disk, and has to be started or have its sleep discarded",
             ),
+            Self::Unsure => {
+                f.write_str("the other computer can't tell whether a Windows is asleep on the disk")
+            }
             Self::NotAsleep => f.write_str("no system is asleep there"),
             Self::Unchecked => f.write_str("Windows has to start and check it first"),
             Self::NotResizable => f.write_str("what is on it can't be resized"),
@@ -756,6 +765,7 @@ impl Why {
             Self::Unlisted(why) => (35, why.clone(), 0),
             Self::OnlyPart => plain(36),
             Self::OtherChange => plain(37),
+            Self::Unsure => plain(38),
         }
     }
 
@@ -798,6 +808,7 @@ impl Why {
             35 => Self::Unlisted(text),
             36 => Self::OnlyPart,
             37 => Self::OtherChange,
+            38 => Self::Unsure,
             _ => return None,
         })
     }

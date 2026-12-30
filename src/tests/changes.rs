@@ -943,13 +943,11 @@ async fn a_windows_that_is_asleep_keeps_its_disk_until_its_sleep_is_discarded() 
         name: String::new(),
     };
     beside();
-    for change in [
-        format(2),
-        Change::Delete { number: 2 },
-        Change::Discard { number: 2 },
-    ] {
+    for change in [format(2), Change::Delete { number: 2 }] {
         assert_eq!(bench.make(change).await, Outcome::NotDone(Why::Asleep));
     }
+    let awake = bench.make(Change::Discard { number: 2 }).await;
+    assert_eq!(awake, Outcome::NotDone(Why::NotAsleep));
     for change in [format(1), Change::Delete { number: 1 }] {
         beside();
         assert_eq!(bench.make(change).await, DONE);
@@ -1791,6 +1789,28 @@ struct Claims {
     panics: AtomicBool,
     /// The system doesn't say which disks there are.
     says_nothing: AtomicBool,
+    /// Each read of the disk by a tool takes a while, or fails.
+    is_slow: AtomicBool,
+    fails: AtomicBool,
+}
+
+/// A disk of which each read by a tool takes a while, or fails.
+struct Dying(Box<dyn crate::bytes::Bytes>, bool);
+
+impl crate::bytes::Bytes for Dying {
+    fn length(&self) -> u64 {
+        self.0.length()
+    }
+    fn read_at(&self, into: &mut [u8], at: u64) -> io::Result<()> {
+        // A listing reads a few bytes or whole MiB, and a tool by FUSE what is between.
+        if (4096..MIB as usize).contains(&into.len()) && at >= 2 * MIB {
+            if self.1 {
+                return Err(io::Error::other("a bad sector"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(700));
+        }
+        self.0.read_at(into, at)
+    }
 }
 
 impl crate::server::Computer for Claims {
@@ -1805,7 +1825,13 @@ impl crate::server::Computer for Claims {
         self.is_taken.load(Ordering::SeqCst) || self.linux.is_held(name)
     }
     fn open(&self, name: &str) -> io::Result<Box<dyn crate::bytes::Bytes>> {
-        self.linux.open(name)
+        let disk = self.linux.open(name)?;
+        let fails = self.fails.load(Ordering::SeqCst);
+        Ok(if fails || self.is_slow.load(Ordering::SeqCst) {
+            Box::new(Dying(disk, fails))
+        } else {
+            disk
+        })
     }
     fn to_change(&self, name: &str) -> io::Result<Arc<dyn crate::engine::Device>> {
         self.linux.to_change(name)
@@ -1838,6 +1864,8 @@ async fn what_a_change_touches_is_claimed_and_no_more() {
         is_taken: AtomicBool::new(false),
         panics: AtomicBool::new(false),
         says_nothing: AtomicBool::new(false),
+        is_slow: AtomicBool::new(false),
+        fails: AtomicBool::new(false),
     });
     let kept = bench.kept.path().to_owned();
     let watched = |bench: &mut Bench| {
@@ -1889,7 +1917,7 @@ async fn what_a_change_touches_is_claimed_and_no_more() {
         .changer
         .go_on(name, Way::Finish)
         .expect("gone on with");
-    work.stop();
+    work.feed.send(Fed::Gone).await.expect("taken");
     let _ = ended(&work).await;
     assert_eq!(claimed(), [None]);
 }
@@ -2071,6 +2099,8 @@ async fn why_no_disk_is_known_is_said_and_a_change_can_go_on_afterwards() {
             is_taken: AtomicBool::new(false),
             panics: AtomicBool::new(false),
             says_nothing: AtomicBool::new(true),
+            is_slow: AtomicBool::new(false),
+            fails: AtomicBool::new(false),
         });
         let kept = bench.kept.path().to_owned();
         bench.changer = Arc::new(Changer::new(
@@ -2436,6 +2466,8 @@ async fn a_range_that_no_one_waits_for_is_waited_out() {
         is_taken: AtomicBool::new(false),
         panics: AtomicBool::new(false),
         says_nothing: AtomicBool::new(false),
+        is_slow: AtomicBool::new(false),
+        fails: AtomicBool::new(false),
     });
     let kept = bench.kept.path().to_owned();
     bench.changer = Arc::new(Changer::new(
@@ -2531,6 +2563,8 @@ async fn whether_a_change_can_be_reversed_is_said_without_the_journal_too() {
             reads: AtomicUsize::new(2),
         })));
         let work = bench.changer.go_on(name, way).expect("goes on");
+        // By now it has found that it can't go on, and looks for the journal.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         work.stop();
         let Outcome::CutOff(cut) = ended(&work).await else {
             panic!("it went on")
@@ -2602,4 +2636,139 @@ async fn a_disk_image_of_which_nothing_is_right_is_wanted_as_a_whole() {
         .expect("taken");
     assert_eq!(ended(&work).await, DONE);
     assert!(bench.image()[..image.len()] == image);
+}
+
+/// An NTFS filesystem of `mib` on which a Windows is asleep.
+fn sleeping_windows(mib: u64) -> Vec<u8> {
+    let folder = tempfile::tempdir().expect("a folder");
+    let [part, sleep] = ["part", "sleep"].map(|name| folder.path().join(name));
+    fs::File::create(&part)
+        .and_then(|part| part.set_len(mib * MIB))
+        .expect("made");
+    fs::write(&sleep, [&b"hibr"[..], &[7; 100_000]].concat()).expect("written");
+    assert!(
+        tool("mkntfs", &["-F", "-Q", "-q", text(&part)])
+            .status
+            .success()
+    );
+    let copy = ["-f", "-q", text(&part), text(&sleep), "hiberfil.sys"];
+    assert!(tool("ntfscp", &copy).status.success());
+    fs::read(&part).expect("read")
+}
+
+#[tokio::test]
+async fn of_two_systems_that_are_asleep_neither_is_passed_over() {
+    let windows = sleeping_windows(30);
+    let mut linux = vec![0; MIB as usize];
+    linux[4086..4096].copy_from_slice(b"S1SUSPEND\0");
+    for (first, second) in [(&windows, &linux), (&linux, &windows)] {
+        let bench = Bench::new(80);
+        assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+        assert_eq!(bench.make(make(40, 30, None)).await, DONE);
+        write(&bench.disk, 2 * MIB, first);
+        write(&bench.disk, 40 * MIB, second);
+        let before = bench.image();
+        for number in [1, 2] {
+            for change in [
+                format(Some(number), None),
+                Change::Delete { number },
+                Change::Image {
+                    number: Some(number),
+                    length: None,
+                    mark: Vec::new(),
+                },
+            ] {
+                assert_eq!(bench.disk().await.allows(&change), Err(Why::Asleep));
+                assert_eq!(bench.make(change).await, Outcome::NotDone(Why::Asleep));
+            }
+        }
+        assert_eq!(
+            bench.make(make(72, 5, None)).await,
+            Outcome::NotDone(Why::Asleep)
+        );
+        assert!(bench.image() == before);
+        // One after the other can be discarded, and then the disk is changed as any other.
+        assert_eq!(bench.make(Change::Discard { number: 1 }).await, DONE);
+        assert_eq!(
+            bench.make(Change::Delete { number: 1 }).await,
+            Outcome::NotDone(Why::Asleep)
+        );
+        assert_eq!(bench.make(Change::Discard { number: 2 }).await, DONE);
+        assert_eq!(bench.make(Change::Delete { number: 1 }).await, DONE);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_that_answers_slowly_is_listed_and_its_changes_can_be_stopped() {
+    let mut bench = Bench::new(80);
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    write(&bench.disk, 2 * MIB, &sleeping_windows(30));
+    let target = bench.disk().await.target();
+    let slow = || Claims {
+        linux: Linux::at(bench.computer.path()),
+        claimed: Mutex::default(),
+        is_taken: AtomicBool::new(false),
+        panics: AtomicBool::new(false),
+        says_nothing: AtomicBool::new(false),
+        is_slow: AtomicBool::new(true),
+        fails: AtomicBool::new(false),
+    };
+    let server = crate::Server::of(slow());
+    let listed = tokio::spawn(async move { super::listed(&server).await });
+    let kept = bench.kept.path().to_owned();
+    let changer = Changer::new(Arc::new(slow()), Arc::new(|_, _| None), 256 * MIB, kept);
+    bench.changer = Arc::new(changer);
+    bench.changer.attach(Some(bench.journal.clone()));
+    let work = bench
+        .changer
+        .begin(Name::new(), target, Change::Delete { number: 1 });
+    let work = work.expect("a new name");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    work.stop();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(3), ended(&work)).await;
+    assert_eq!(
+        ended.expect("it ends at once"),
+        Outcome::NotDone(Why::Stopped)
+    );
+    // All is told but whether a Windows is asleep.
+    let disks = listed.await.expect("joined").expect("listed");
+    let holds = &disks[0].part(1).expect("there").holds;
+    assert!(
+        matches!(holds, Holds::Filesystem { kind, asleep: None, .. } if kind == "ntfs"),
+        "{holds:?}"
+    );
+}
+
+#[tokio::test]
+async fn where_a_windows_can_be_asleep_nothing_beside_it_is_changed() {
+    let mut bench = Bench::new(80);
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    write(&bench.disk, 2 * MIB, &sleeping_windows(30));
+    let claims = Claims {
+        linux: Linux::at(bench.computer.path()),
+        claimed: Mutex::default(),
+        is_taken: AtomicBool::new(false),
+        panics: AtomicBool::new(false),
+        says_nothing: AtomicBool::new(false),
+        is_slow: AtomicBool::new(false),
+        fails: AtomicBool::new(true),
+    };
+    let kept = bench.kept.path().to_owned();
+    bench.changer = Arc::new(Changer::new(
+        Arc::new(claims),
+        Arc::new(|_, _| None),
+        256 * MIB,
+        kept,
+    ));
+    bench.changer.attach(Some(bench.journal.clone()));
+    let before = bench.image();
+    assert_eq!(
+        bench.make(make(40, 10, None)).await,
+        Outcome::NotDone(Why::Unsure)
+    );
+    assert!(bench.image() == before);
+    // It can be erased itself, and with the whole disk.
+    assert_eq!(bench.make(format(Some(1), None)).await, DONE);
+    write(&bench.disk, 0, &before);
+    assert_eq!(bench.make(format(None, None)).await, DONE);
 }
