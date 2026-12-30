@@ -12,7 +12,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
 use crate::change::{Change, CutOff, Outcome, Target, Why};
-use crate::changer::{Changer, Fed, Work};
+use crate::changer::{ByName, Changer, Fed, Work};
 use crate::disks::{self, change, changes, erase, image, keep, range, recall, settle, which};
 use crate::engine::Way;
 use crate::journal::{Journal, Name};
@@ -262,13 +262,6 @@ fn ended(outcome: Outcome) -> change::Changing {
     }
 }
 
-/// What was found of a change that was asked about.
-enum Found {
-    Work(Arc<Work>),
-    Over(Outcome),
-    None,
-}
-
 /// Tells a client how far a change is, and what came of it.
 struct Reporter {
     changer: Arc<Changer>,
@@ -291,16 +284,8 @@ impl Reporter {
     }
 }
 
-fn find(changer: &Arc<Changer>, asked: change::ChangingFrom) -> Found {
+fn find(changer: &Arc<Changer>, asked: change::ChangingFrom) -> ByName {
     use change::ChangingFrom as From;
-    let known = |name| match changer.work(name) {
-        Some(work) => Found::Work(work),
-        None => match changer.outcome(name) {
-            Ok(Some((_, _, outcome))) => Found::Over(outcome),
-            Ok(None) => Found::None,
-            Err(why) => Found::Over(Outcome::NotKnown(why)),
-        },
-    };
     match asked {
         From::Make(asked) => {
             let (target, change) = (
@@ -309,9 +294,9 @@ fn find(changer: &Arc<Changer>, asked: change::ChangingFrom) -> Found {
             );
             match target.zip(change) {
                 Some((target, change)) => {
-                    Found::Work(changer.begin(Name(asked.name), target, change))
+                    ByName::Work(changer.begin(Name(asked.name), target, change))
                 }
-                None => Found::Over(Outcome::NotDone(Why::Changed)),
+                None => ByName::Over(Outcome::NotDone(Why::Changed)),
             }
         }
         From::Resume(asked) => {
@@ -321,11 +306,11 @@ fn find(changer: &Arc<Changer>, asked: change::ChangingFrom) -> Found {
                 Way::Reverse
             };
             match changer.go_on(Name(asked.name), way, asked.check) {
-                Ok(work) => Found::Work(work),
-                Err(_) => known(Name(asked.name)),
+                Ok(work) => ByName::Work(work),
+                Err(_) => changer.known(Name(asked.name)),
             }
         }
-        From::Await(asked) => known(Name(asked.name)),
+        From::Await(asked) => changer.known(Name(asked.name)),
     }
 }
 
@@ -336,9 +321,9 @@ impl Source<change::Changing> for Reporter {
                 let changer = self.changer.clone();
                 let found = tokio::task::spawn_blocking(move || find(&changer, asked)).await;
                 match found.map_err(|_| Failed::default())? {
-                    Found::Work(work) => self.work = Some(work),
-                    Found::Over(outcome) => return Ok(ended(outcome)),
-                    Found::None => return Ok(change::Changing::NoChange),
+                    ByName::Work(work) => self.work = Some(work),
+                    ByName::Over(outcome) => return Ok(ended(outcome)),
+                    ByName::None => return Ok(change::Changing::NoChange),
                 }
             }
             let work = self.work.clone().ok_or_else(Failed::default)?;

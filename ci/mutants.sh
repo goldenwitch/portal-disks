@@ -48,6 +48,12 @@ run)
     # The Rust job runs the tests on the code as it is.
     # Those of one place in the code take about as long as each other, so they are dealt out.
     cargo mutants --shard "$2" --sharding round-robin --baseline=skip "${place[@]}" "${changes[@]}"
+    # A test that is stopped leaves its disks in memory. Had that filled, every mutant after it would have failed for want of room.
+    if [[ -n ${CI-} ]]; then
+        free=$(df --output=avail --block-size=1M "$TMPDIR" | tail -1)
+        echo "$free MiB of memory left for disks"
+        ((free > 1024))
+    fi
     ;;
 *)
     echo "usage: ci/mutants.sh plan | run <n>/<of>" >&2

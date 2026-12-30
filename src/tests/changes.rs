@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use super::MIB;
 use super::made::{Computer, fill, parts, text, tool, write};
-use crate::changer::{Changer, Fed, Work};
+use crate::changer::{ByName, Changer, Fed, Work};
 use crate::engine::Way;
 use crate::linux::Linux;
 use crate::{
@@ -1897,4 +1897,89 @@ async fn what_is_mended_right_after_the_first_mebibyte_is_mended() {
     let after = bench.image();
     let there = 3 * MIB as usize..3 * MIB as usize + 4096;
     assert!(before[there.clone()] != after[there]);
+}
+
+/// A journal in which the first look at what there is takes a while, and sees what came meanwhile.
+struct Slow {
+    journal: FolderJournal,
+    looks: AtomicUsize,
+}
+
+impl Slow {
+    fn wait_for(&self, is: impl Fn() -> bool) {
+        if self.looks.fetch_add(1, Ordering::SeqCst) == 0 {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while !is() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+impl Journal for Slow {
+    fn changes(&self) -> io::Result<Vec<Name>> {
+        self.journal.changes()
+    }
+    fn records(&self, change: Name) -> io::Result<Vec<Vec<u8>>> {
+        self.wait_for(|| {
+            self.journal
+                .records(change)
+                .is_ok_and(|records| !records.is_empty())
+        });
+        self.journal.records(change)
+    }
+    fn add(&self, change: Name, record: &[u8]) -> io::Result<()> {
+        self.journal.add(change, record)
+    }
+    fn erase(&self, change: Name) -> io::Result<()> {
+        self.journal.erase(change)
+    }
+}
+
+#[tokio::test]
+async fn one_that_begins_as_it_is_looked_for_is_not_taken_for_left() {
+    let bench = Bench::new(40);
+    let journal = Arc::new(Slow {
+        journal: FolderJournal::at(bench.kept.path().join("slow")).expect("a journal"),
+        looks: AtomicUsize::new(0),
+    });
+    bench.changer.attach(Some(journal.clone()));
+    let name = Name::new();
+    let target = bench.disk().await.target();
+    let changer = bench.changer.clone();
+    let looking = std::thread::spawn(move || changer.known(name));
+    while journal.looks.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let work = bench.changer.begin(name, target, make(2, 10, None));
+    assert!(matches!(looking.join().expect("looked"), ByName::None));
+    assert_eq!(ended(&work).await, DONE);
+    let said = bench.changer.outcome(name).expect("read").expect("there").2;
+    assert_eq!(said, DONE);
+}
+
+#[tokio::test]
+async fn a_format_that_lost_its_journal_says_that_all_can_be_written_over() {
+    let bench = Bench::new(80);
+    assert_eq!(bench.make(make(2, 60, None)).await, DONE);
+    *bench.journal.left.lock().expect("unpoisoned") = Some(2);
+    let format = Change::Format {
+        number: Some(1),
+        format: Some(Format::Ext4),
+        name: String::new(),
+    };
+    let (_, work, _feed) = bench.start(format).await;
+    while !bench.journal.waited.load(Ordering::SeqCst) {
+        assert!(work.outcome.borrow().is_none(), "it ended first");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    bench.changer.attach(None);
+    work.stop();
+    let Outcome::CutOff(cut) = ended(&work).await else {
+        panic!("it was erased")
+    };
+    assert_eq!(
+        (cut.reversible, cut.written, cut.most),
+        (false, 0, 60 * MIB)
+    );
 }

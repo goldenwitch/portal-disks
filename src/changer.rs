@@ -52,6 +52,8 @@ pub(crate) struct Work {
     /// How many bytes are done, and of how many, as far as that is known.
     done: AtomicU64,
     of: AtomicU64,
+    /// How much a format may have written over, once it may.
+    most: AtomicU64,
     /// Where a disk image is wanted from, once it is.
     pub(crate) wants: watch::Sender<Option<u64>>,
     pub(crate) outcome: watch::Sender<Option<Outcome>>,
@@ -78,6 +80,7 @@ impl Work {
             stop: AtomicBool::new(false),
             done: AtomicU64::new(0),
             of: AtomicU64::new(0),
+            most: AtomicU64::new(0),
             wants: watch::Sender::new(None),
             outcome: watch::Sender::new(None),
         }
@@ -119,6 +122,13 @@ impl Work {
     }
 }
 
+/// What is known of a change by its name.
+pub(crate) enum ByName {
+    Work(Arc<Work>),
+    Over(Outcome),
+    None,
+}
+
 pub(crate) struct Changer {
     computer: Arc<dyn Computer>,
     journal: Mutex<Option<Arc<dyn Journal>>>,
@@ -128,7 +138,8 @@ pub(crate) struct Changer {
     /// Where views are shown.
     among: PathBuf,
     works: Mutex<HashMap<Name, Arc<Work>>>,
-    /// Held while a change is taken on again or forgotten, so that neither goes by what the other changes.
+    /// Held while a change is taken on or forgotten, and while one that no one works on is looked for in the journal. So none of these
+    /// goes by what another changes.
     settling: Mutex<()>,
     /// Nothing new is begun once the computer is to restart.
     closing: AtomicBool,
@@ -375,6 +386,7 @@ impl Changer {
     /// Takes a change on, if it isn't yet, on a thread of its own. One that comes twice by one name is one change.
     pub(crate) fn begin(self: &Arc<Self>, name: Name, target: Target, change: Change) -> Arc<Work> {
         let (work, is_new) = {
+            let _settling = self.settling();
             let mut works = self.works();
             if let Some(work) = works.get(&name) {
                 (work.clone(), false)
@@ -420,7 +432,7 @@ impl Changer {
         way: Way,
         checks: bool,
     ) -> Result<Arc<Work>, Why> {
-        let _settling = self.settling.lock().unwrap_or_else(PoisonError::into_inner);
+        let _settling = self.settling();
         let state = self.state(name)?.ok_or(Why::NoPart)?;
         let (target, change) = of_asked(&state.asked()).ok_or(Why::Changed)?;
         let work = Arc::new(Work {
@@ -458,7 +470,7 @@ impl Changer {
 
     /// Erases the record of a change that is over, or that the person gives up.
     pub(crate) fn forget(&self, name: Name) -> Result<(), Why> {
-        let _settling = self.settling.lock().unwrap_or_else(PoisonError::into_inner);
+        let _settling = self.settling();
         if self
             .work(name)
             .is_some_and(|work| work.outcome.borrow().is_none())
@@ -473,6 +485,23 @@ impl Changer {
         Ok(())
     }
 
+    fn settling(&self) -> MutexGuard<'_, ()> {
+        self.settling.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The change by a name, if it was asked for since the server started, and otherwise what the journal has of it.
+    pub(crate) fn known(&self, name: Name) -> ByName {
+        let _settling = self.settling();
+        if let Some(work) = self.work(name) {
+            return ByName::Work(work);
+        }
+        match self.outcome(name) {
+            Ok(Some((_, _, outcome))) => ByName::Over(outcome),
+            Ok(None) => ByName::None,
+            Err(why) => ByName::Over(Outcome::NotKnown(why)),
+        }
+    }
+
     fn state(&self, name: Name) -> Result<Option<State>, Why> {
         Ok(State::of(&self.records(name)?))
     }
@@ -484,7 +513,8 @@ impl Changer {
             .map_err(|error| Why::Journal(words(&error)))
     }
 
-    /// The outcome of a change that no one works on, by the journal; none if it has none.
+    /// The outcome of a change that no one works on, by the journal; none if it has none. One that is only begun is told there to be not
+    /// done, so no one may take it on meanwhile.
     pub(crate) fn outcome(&self, name: Name) -> Result<Option<(Target, Change, Outcome)>, Why> {
         let records = self.records(name)?;
         let Some(state) = State::of(&records) else {
@@ -538,6 +568,7 @@ impl Changer {
             .map_err(|error| Why::Journal(words(&error)))?;
         let mut left = Vec::new();
         for name in names {
+            let _settling = self.settling();
             if self
                 .work(name)
                 .is_some_and(|work| work.outcome.borrow().is_none())
@@ -579,7 +610,10 @@ impl Changer {
                         why,
                         reversible: !erases,
                         written,
-                        most: written + STRETCH,
+                        most: match work.most.load(Ordering::Relaxed) {
+                            0 => written + STRETCH,
+                            most => most,
+                        },
                     });
                 }
                 Ok(None) | Err(_) => std::thread::sleep(AGAIN),
@@ -1144,6 +1178,7 @@ impl Changer {
         format: Option<Format>,
         name: &str,
     ) -> Result<Vec<u8>, Why> {
+        work.most.store(length, Ordering::Relaxed);
         erasing.allow(length)?;
         let Some(format) = format else {
             return Ok(vec![0; engine::held(length) as usize]);
