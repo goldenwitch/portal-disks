@@ -43,6 +43,11 @@ jobs:
         if: runner.os == 'Linux'
         run: ci/spdx.sh
 
+      # The rules of design/changes.md, over every way that a change can go.
+      - name: What becomes of a change
+        if: runner.os == 'Linux'
+        run: python3 model/change.py
+
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
@@ -50,12 +55,67 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # The tests make disks with the tools that people do.
+      - name: Install the disk tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes dosfstools e2fsprogs fdisk fuse3 gdisk ntfs-3g util-linux
+
       - name: Test
         run: cargo test --workspace --all-targets
+
+      # On a disk of the kernel's own, which is a file that it uses as one.
+      - name: Test as root
+        if: runner.os == 'Linux'
+        run: sudo --preserve-env=PATH,HOME env "CARGO_TARGET_DIR=$PWD/target" "$(which cargo)" test --lib -- --ignored
 
       # The code in the documentation.
       - name: Test the documentation
         run: cargo test --workspace --doc
+
+  # The disks of virtual machines, as their own kernels have them, and machines that stop dead in the middle of a change.
+  bench:
+    name: Linux on virtual machines
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      # Ubuntu's kernel is taken out of its package, and not installed: that would bring all of its firmware,
+      # and make the runner's own start again. It has all that the machines need built in.
+      - name: Install the machines
+        # Ubuntu's mirror can take minutes over what usually takes seconds.
+        timeout-minutes: 15
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt="sudo -E apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20"
+          $apt update
+          $apt install -y --no-install-recommends qemu-system-x86 busybox-static cpio \
+              dosfstools e2fsprogs gdisk ntfs-3g util-linux
+          kernel=$(apt-cache depends linux-image-generic | sed -n 's/.*Depends: linux-image-\([0-9].*\)/\1/p')
+          mkdir kernel && cd kernel
+          apt-get download "linux-image-$kernel"
+          dpkg -x *.deb .
+          sudo install -m 644 "boot/vmlinuz-$kernel" /boot/
+          # Running machines at the computer's own speed is root's.
+          sudo chmod 666 /dev/kvm
+
+      - name: Bench
+        run: bench/linux.py --keep machines
+
+      - name: Keep what the machines said
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: machines
+          path: machines/*/said.log
 
   # Each small change that cargo-mutants makes to the library, such as a comparison turned around, has to
   # make a test fail. A pull request's are those to the lines that it changes, and a run by hand makes all
@@ -119,9 +179,12 @@ jobs:
       - name: Install cargo-mutants
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-mutants@27.1.0
+          tool: cargo-mutants@27.1.0,cargo-nextest
 
-      # A mutant that makes the tests hang fails this too, since a hang doesn't say what is wrong.
+      - name: Install the disk tools
+        run: sudo apt-get update && sudo apt-get install --yes dosfstools e2fsprogs fdisk fuse3 gdisk ntfs-3g util-linux
+
+      # A test that hangs is stopped and counted a failure (.config/nextest.toml).
       - name: Mutate and test
         env:
           BASE: ${{ github.base_ref }}

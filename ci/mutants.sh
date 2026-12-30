@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 
 # About how many a shard has, and the most shards.
 each=40
-most=12
+most=20
 
 changes=()
 if [[ -n ${BASE-} ]]; then
@@ -40,11 +40,20 @@ run)
     export CARGO_INCREMENTAL=1
     place=()
     if [[ -n ${CI-} ]]; then
-        cargo test --workspace --all-targets --no-run --profile mutants
+        # The tests write some gigabytes to disks that are files, over and over, and a runner's disk is slow.
+        export TMPDIR=/dev/shm
+        cargo nextest run --workspace --no-run --cargo-profile mutants
         place=(--in-place)
     fi
     # The Rust job runs the tests on the code as it is.
-    cargo mutants --shard "$2" --baseline=skip --profile mutants --timeout 60 "${place[@]}" "${changes[@]}"
+    # Those of one place in the code take about as long as each other, so they are dealt out.
+    cargo mutants --shard "$2" --sharding round-robin --baseline=skip "${place[@]}" "${changes[@]}"
+    # A test that is stopped leaves its disks in memory. Had that filled, every mutant after it would have failed for want of room.
+    if [[ -n ${CI-} ]]; then
+        free=$(df --output=avail --block-size=1M "$TMPDIR" | tail -1)
+        echo "$free MiB of memory left for disks"
+        ((free > 1024))
+    fi
     ;;
 *)
     echo "usage: ci/mutants.sh plan | run <n>/<of>" >&2

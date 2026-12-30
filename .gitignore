@@ -1,2 +1,4 @@
 /target/
 /mutants.out*/
+# What the tests make, which has to be on a disk.
+/.tmp*

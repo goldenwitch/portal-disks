@@ -1,0 +1,120 @@
+# The conversations of Portal Disks, between the server, which is the computer that has the disks, and the client, which
+# the person is at.
+#
+# A place or a length on a disk is in bytes. A reason is detail for a person to read.
+
+# Lists the server's disks, as they are now. Each comes as a Disk, then what is said of it, and then Read, which says that
+# this is all of that disk. Listed says that there are no more disks, and Unlisted that the server can't say which it has.
+#
+# Name is what the server's system calls the disk now, which can be another after a restart. Attached is what it is attached by,
+# such as usb. Sector is the size of its sectors. Etag is the server's mark for the disk as it is listed here.
+#
+# A disk that is divided has a Gpt or an Mbr, which are the two kinds of table, and then its Parts and the Frees between them, in the order that
+# they have on the disk. A message on what is on the disk itself can come between its table and them: the disk has the mark of that too, which
+# can be an old one. Missized says that its table is for sectors of this other size. One that isn't divided has one of
+# the messages below.
+#
+# What is on a disk or a part comes after its Disk or its Part. Filesystem has its kind, such as ntfs, its name, and how much of
+# it is used, if counted says that this is known. Swap is Linux's, and asleep says that a system left its memory there to go on from. Encrypted and
+# Member have the kind, the second being of a RAID or of LVM. Empty says that nothing is at its start or its end, Unknown that
+# something is and the server doesn't know what, and Unread that it couldn't be read.
+#
+# What was cut off as it was changed has the note of that, and Noted gives the name of the change. Protected says why the server's
+# application lets no one change the disk or the part.
+#
+# What has it in use comes after that: Mounted says where, Swapping that it is used as swap, Under names a device that is
+# built on it, Open a program that has it open, and Held says that something has it that the server can't name.
+kind list = client:List listing
+listing = server:Disk(name text 256, model text 256, serial text 256, attached text 64, length u64, sector u64,
+                      removable bool, read_only bool, etag exact 32) listing
+        / server:Gpt listing / server:Mbr listing / server:Missized(sector u64) listing
+        / server:Part(number u64, name text 256, start u64, length u64) listing
+        / server:Free(start u64, length u64) listing
+        / server:Filesystem(kind text 32, name text 1024, counted bool, used u64) listing
+        / server:Swap(asleep bool) listing
+        / server:Encrypted(kind text 32) listing / server:Member(kind text 32) listing
+        / server:Empty listing / server:Unknown listing / server:Unread(reason text 1024) listing
+        / server:Mounted(at text 4096) listing / server:Swapping listing
+        / server:Under(device text 256) listing / server:Open(program text 256) listing / server:Held listing
+        / server:Noted(change exact 16) listing / server:Protected(reason text 1024) listing
+        / server:Read listing
+        / server:Listed / server:Unlisted(reason text 1024)
+limit list 4
+pace list server 64
+cancel list client 0
+
+# Asks how small and how large a part can be, in bytes. The target is the disk as the client saw it. A why is a number for the reason, with a text
+# and a place on the disk for those that have one.
+kind range = client:Range(target bytes 1024, number u64) ranging
+ranging = server:Between(least u64, most u64) / server:NoRange(why u64, text text 4096, at u64)
+limit range 2
+cancel range client 0
+
+# Makes a change, by a name of 16 random bytes that the client gives it. A name that the server knows is the same change, and
+# isn't begun again. Resume goes on with one that was cut off: finish says whether to its end or back,
+# and check that a disk image is wanted from its start, to see that it is the same one. Await asks for one that is under way or
+# over.
+#
+# Far says how many bytes are done and of how many, which is 0 if that isn't known. Wants says from where on the server wants a disk image, and the client then opens an
+# image. Then it says what came of the change. CutOff says how much of a disk image is there, and how much was written over
+# at most. NoChange says that the server knows none by that name.
+kind change = client:Make(name exact 16, target bytes 1024, change bytes 1024) changing
+            / client:Resume(name exact 16, finish bool, check bool) changing / client:Await(name exact 16) changing
+changing = server:Far(done u64, of u64) changing / server:Wants(from u64) changing
+         / server:Done(windows_checks bool, restart bool) / server:NotDone(why u64, text text 4096, at u64)
+         / server:NotKnown(why u64, text text 4096, at u64)
+         / server:CutOff(reversible bool, written u64, most u64, why u64, text text 4096, at u64) / server:NoChange
+limit change 4
+pace change server 8
+cancel change client 0
+
+# The bytes of a disk image, for the change of that name, from this place in it on, which is where the server wants them. All says that this was all of it. Enough says that the
+# server takes no more.
+kind image = client:Image(name exact 16, from u64) sending
+sending = client:Bytes(bytes bytes 65536) sending / client:All sent
+sent = server:Enough
+limit image 2
+pace image client 16
+cancel image client 0
+cancel image server 0
+
+# Stops a change, or forgets one that is over or that was cut off. The answer to the first is only that it was asked.
+kind settle = client:Stop(name exact 16) settling / client:Forget(name exact 16) settling
+settling = server:Ended / server:NotEnded(why u64, text text 4096, at u64)
+limit settle 1
+
+# Lists the changes that the server knows: those that are under way, and those that the journal has.
+kind changes = client:Changes telling
+telling = server:UnderWay(name exact 16, target bytes 1024, change bytes 1024) telling
+        / server:Over(name exact 16, target bytes 1024, change bytes 1024) telling
+        / server:WasCutOff(name exact 16, target bytes 1024, change bytes 1024, reversible bool, written u64, most u64,
+                           why u64, text text 4096, at u64) telling
+        / server:Told / server:Untold(why u64, text text 4096, at u64)
+limit changes 2
+pace changes server 16
+cancel changes client 0
+
+# The journal, where the client has it. A record is sent in pieces, and is safe once the client says Safe. Unsafe says why it isn't, or why
+# the journal can't be read.
+kind keep = server:Keep(name exact 16) keeping
+keeping = server:Piece(piece bytes 65536) keeping / server:Whole judging
+judging = client:Safe / client:Unsafe(reason text 1024)
+limit keep 4
+pace keep server 16
+kind erase = server:Erase(name exact 16) judging
+limit erase 4
+kind recall = server:Recall(name exact 16) recalling
+recalling = client:Recorded(piece bytes 65536) recalling / client:RecordEnds recalling / client:Recalled
+          / client:Lost(reason text 1024)
+limit recall 4
+pace recall client 16
+cancel recall server 0
+kind which = server:Which naming
+naming = client:Name(name exact 16) naming / client:Named / client:Unnamed(reason text 1024)
+limit which 2
+pace which client 64
+cancel which server 0
+
+# While a disk image fills what there is of the session, it can still be stopped, and says how far it is.
+precede settle image
+precede change image

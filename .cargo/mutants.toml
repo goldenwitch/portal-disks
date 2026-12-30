@@ -1,0 +1,45 @@
+# The bench program is for virtual machines (bench/linux.py), and isn't tested itself.
+exclude_globs = ["examples/**"]
+exclude_re = [
+    # Only root can have a device for itself or change what the system has of a disk, and the tests aren't run as root. One of them is, and so are
+    # the virtual machines of bench/linux.py, without mutants.
+    "is_held",
+    "take_up",
+    "tells?_the_system",
+    "with_loops",
+    "forget -> io::Result",
+    "in <impl Computer for Linux>::claim",
+    "<impl Device for Opened>::keep",
+    # It is about a record of 1 GiB.
+    "in kinds",
+    "asking.rs:.* replace << with >>",
+    # The engine asks these of no journal.
+    "Patient<'_>>::(changes|erase)",
+    # These come to the same as what they replace: telling the journal again what it has, asking for the smallest size where the size stays, and
+    # holding back more than has to be.
+    "replace > with >= in Erasing<'a>::allow",
+    "replace < with <= in Changer::resized",
+    "replace > with >= in Changer::resized",
+    "replace / with % in Changer::resized",
+    "replace < with <= in Image<'a>::next_stretch",
+    "replace < with <= in Shown::read",
+    "replace / with % in Shown::read",
+    "replace == with != in Format::would_make",
+    # A folder that the disk hasn't kept, a disk that gives less than it is asked for, and what the tools say when they fail in other ways, can't be
+    # had in a test.
+    "FolderJournal::keep",
+    "replace \\+ with - in <impl Device for Opened>::read_back",
+    "match guard said.contains",
+    # How far a resize is while it goes on is over before a test can ask, and what it comes to in the end is tested.
+    "delete ! in Changer::resized",
+    # The bits that are set there were cleared just before.
+    "replace \\| with \\^ in random",
+]
+
+# The tests run under nextest (.config/nextest.toml): the first test to fail decides a mutant, in that test's own time, and one that
+# hangs is stopped and counted a failure. This timeout is only for what nextest can't stop, so it is long.
+test_tool = "nextest"
+minimum_test_timeout = 300
+
+# Each mutant's tests are built without debug information, which links less.
+profile = "mutants"

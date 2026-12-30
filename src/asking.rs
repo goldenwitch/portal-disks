@@ -1,0 +1,610 @@
+// SPDX-License-Identifier: BUSL-1.1
+//! The client's side of changes, and the journal that it keeps for the server.
+
+use std::fmt;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use contracts_behaviors::typed::{Answer, Awaited, End, Given, Next, Source};
+use contracts_behaviors::{ConversationId, Failed, Refusal, Session};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::change::{Change, CutOff, Outcome, Target, Why};
+use crate::client::{Client, ClientKinds, shown};
+use crate::disk::Use;
+use crate::disks::{self, change, changes, erase, image, keep, range, recall, settle, which};
+use crate::journal::{Journal, Name};
+use crate::later::{Later, cut};
+
+/// The most bytes of a record that are taken. A server that sends without end would fill this computer's memory.
+const RECORD: usize = 1 << 30;
+
+/// The most bytes of a disk image in one message.
+const PIECE: usize = 65536;
+
+/// The journal that the application keeps here for the server, if it does.
+pub(crate) type Kept = Option<Arc<dyn Journal>>;
+
+/// A record as it comes.
+pub struct Coming {
+    name: Name,
+    record: Mutex<Vec<u8>>,
+}
+
+/// What the client's kinds are bound to, but for the listing.
+pub(crate) struct Kinds {
+    pub(crate) erase: erase::Client<Name>,
+    pub(crate) image: image::Client<Mutex<Option<mpsc::Receiver<image::Sending>>>>,
+    pub(crate) keep: keep::Client<Coming>,
+    pub(crate) recall: recall::Client<Name>,
+    pub(crate) which: which::Client<()>,
+}
+
+fn with<T>(journal: &Kept, ask: impl FnOnce(&dyn Journal) -> io::Result<T>) -> Result<T, String> {
+    let journal = journal.as_ref().ok_or("this computer keeps no journal")?;
+    ask(&**journal).map_err(|error| cut(&error.to_string(), 1024))
+}
+
+pub(crate) fn kinds(journal: Kept) -> Kinds {
+    let (keeping, erasing, recalling, naming) =
+        (journal.clone(), journal.clone(), journal.clone(), journal);
+    Kinds {
+        erase: erase::Client::new(erase::ClientSources {
+            context: |asked: &disks::Erase| Name(asked.name),
+            judging: move |name: Arc<Name>, _| {
+                let journal = erasing.clone();
+                Later::of(move || {
+                    vec![match with(&journal, |journal| journal.erase(*name)) {
+                        Ok(()) => erase::Judging::Safe,
+                        Err(reason) => disks::Unsafe { reason }.into(),
+                    }]
+                })
+            },
+        }),
+        image: image::Client::new(image::ClientSources {
+            context: Given::<Mutex<Option<mpsc::Receiver<image::Sending>>>>::new(),
+            sending: |pieces: Arc<Mutex<Option<_>>>, _| {
+                Pieces(pieces.lock().unwrap_or_else(PoisonError::into_inner).take())
+            },
+        }),
+        keep: keep::Client::new(keep::ClientSources {
+            context: |asked: &disks::Keep| Coming {
+                name: Name(asked.name),
+                record: Mutex::default(),
+            },
+            judging: move |coming: Arc<Coming>, _| {
+                let journal = keeping.clone();
+                Later::of(move || {
+                    let record = coming.record.lock().unwrap_or_else(PoisonError::into_inner);
+                    let went = if record.len() > RECORD {
+                        Err("the record is too long".to_owned())
+                    } else {
+                        with(&journal, |journal| journal.add(coming.name, &record))
+                    };
+                    vec![match went {
+                        Ok(()) => keep::Judging::Safe,
+                        Err(reason) => disks::Unsafe { reason }.into(),
+                    }]
+                })
+            },
+        })
+        .on_piece(|coming, said| {
+            let mut record = coming.record.lock().unwrap_or_else(PoisonError::into_inner);
+            // One piece past the most says that it was too long.
+            if record.len() <= RECORD {
+                record.extend(said.piece);
+            }
+            std::future::ready(())
+        })
+        .in_order(),
+        recall: recall::Client::new(recall::ClientSources {
+            context: |asked: &disks::Recall| Name(asked.name),
+            recalling: move |name: Arc<Name>, _| {
+                let journal = recalling.clone();
+                Later::of(
+                    move || match with(&journal, |journal| journal.records(*name)) {
+                        Ok(records) => {
+                            let mut said = Vec::new();
+                            for record in records {
+                                let pieces = record.chunks(PIECE);
+                                said.extend(pieces.map(|piece| {
+                                    disks::Recorded {
+                                        piece: piece.to_vec(),
+                                    }
+                                    .into()
+                                }));
+                                said.push(recall::Recalling::RecordEnds);
+                            }
+                            said.push(recall::Recalling::Recalled);
+                            said
+                        }
+                        Err(reason) => vec![disks::Lost { reason }.into()],
+                    },
+                )
+            },
+        }),
+        which: which::Client::new(which::ClientSources {
+            context: |_| (),
+            naming: move |_, _| {
+                let journal = naming.clone();
+                Later::of(move || match with(&journal, |journal| journal.changes()) {
+                    Ok(names) => {
+                        let names = names
+                            .into_iter()
+                            .map(|name| disks::Name { name: name.0 }.into());
+                        names.chain([which::Naming::Named]).collect()
+                    }
+                    Err(reason) => vec![disks::Unnamed { reason }.into()],
+                })
+            },
+        }),
+    }
+}
+
+/// The pieces of a disk image, as the application gives them.
+struct Pieces(Option<mpsc::Receiver<image::Sending>>);
+
+impl Source<image::Sending> for Pieces {
+    fn next(&mut self) -> Answer<'_, image::Sending> {
+        Box::pin(async move {
+            let pieces = self.0.as_mut().ok_or_else(Failed::default)?;
+            pieces
+                .recv()
+                .await
+                .ok_or_else(|| Failed::new("the disk image was given up"))
+        })
+    }
+}
+
+/// Why the server didn't answer as was asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotAnswered {
+    /// The server says why.
+    Refused(Why),
+    /// The server knows no change by that name.
+    NoChange,
+    /// The session ended. A change can be going on. The application asks for it by its name in the next session.
+    Lost,
+    /// The two computers' libraries don't understand each other.
+    Fault,
+}
+
+impl fmt::Display for NotAnswered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(why) => why.fmt(f),
+            Self::NoChange => f.write_str("the other computer knows of no such change"),
+            Self::Lost => f.write_str("the session with the other computer ended"),
+            Self::Fault => f.write_str("the other computer answered with something else"),
+        }
+    }
+}
+
+impl std::error::Error for NotAnswered {}
+
+fn refused(refusal: &Refusal) -> NotAnswered {
+    match refusal {
+        Refusal::SessionOver | Refusal::Closed => NotAnswered::Lost,
+        _ => NotAnswered::Fault,
+    }
+}
+
+fn over(end: &End) -> NotAnswered {
+    match end {
+        End::Lost => NotAnswered::Lost,
+        _ => NotAnswered::Fault,
+    }
+}
+
+fn why(code: u64, text: &str, at: u64) -> Result<Why, NotAnswered> {
+    Why::of(code, shown(text), at).ok_or(NotAnswered::Fault)
+}
+
+/// What a change says as it goes on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Said {
+    /// So many bytes are done, of so many if that is known.
+    Far {
+        done: u64,
+        of: Option<u64>,
+    },
+    /// The server wants the disk image, from this place in it to its end. It says so once, and the application gives it by
+    /// [`Changing::feed`].
+    Wants {
+        from: u64,
+    },
+    Over(Outcome),
+}
+
+/// A change that the server is at work on. Dropping this doesn't stop it.
+pub struct Changing<S: Session> {
+    kinds: ClientKinds<S>,
+    name: Name,
+    said: Awaited<change::Received>,
+    id: ConversationId,
+    over: Arc<AtomicBool>,
+    /// Where the disk image was wanted from.
+    wanted: u64,
+}
+
+impl<S: Session> Drop for Changing<S> {
+    fn drop(&mut self) {
+        // It is refused where the conversation has ended, which is as well.
+        let _ = self.kinds.cancel(self.id, "");
+    }
+}
+
+/// One that the server knows of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Known {
+    pub name: Name,
+    pub target: Target,
+    pub change: Change,
+    pub is: Is,
+}
+
+/// Where a change is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Is {
+    UnderWay,
+    /// It is done or not done. The journal has it until the application forgets it.
+    Over,
+    CutOff(CutOff),
+}
+
+impl<S: Session> Client<S> {
+    /// How small and how large a part can be, in bytes. The server reads the filesystem for that, which can take minutes.
+    ///
+    /// # Errors
+    ///
+    /// What is in the way of a resize, or why there is no answer.
+    pub async fn range(&self, target: &Target, number: u64) -> Result<(u64, u64), NotAnswered> {
+        let asked = disks::Range {
+            target: target.to_bytes(),
+            number,
+        };
+        let said = self.kinds().range.open_awaited_when_room(asked, ()).await;
+        match said.map_err(|refusal| refused(&refusal))?.next().await {
+            Next::Received(range::Received::Between(it)) => Ok((it.least, it.most)),
+            Next::Received(range::Received::NoRange(it)) => {
+                Err(NotAnswered::Refused(why(it.why, &it.text, it.at)?))
+            }
+            Next::End(end) => Err(over(&end)),
+        }
+    }
+
+    /// Asks for a change to the disk that is `target`. `name` is a new one, which the application keeps to ask for the change by it
+    /// later. Asked for twice by one name, it is made once.
+    ///
+    /// # Errors
+    ///
+    /// It can't be asked for.
+    pub async fn make(
+        &self,
+        name: Name,
+        target: &Target,
+        change: &Change,
+    ) -> Result<Changing<S>, NotAnswered> {
+        change.is_short().map_err(NotAnswered::Refused)?;
+        let (target, change) = (target.to_bytes(), change.to_bytes());
+        self.changing(
+            name,
+            disks::Make {
+                name: name.0,
+                target,
+                change,
+            },
+        )
+        .await
+    }
+
+    /// Has a change that was cut off finished. A disk image is then wanted from where it stopped, and the application makes sure that it
+    /// is the same one.
+    ///
+    /// # Errors
+    ///
+    /// It can't be asked for.
+    pub async fn finish(&self, name: Name) -> Result<Changing<S>, NotAnswered> {
+        self.changing(
+            name,
+            disks::Resume {
+                name: name.0,
+                finish: true,
+                check: false,
+            },
+        )
+        .await
+    }
+
+    /// Has a disk image that was cut off finished, where the application can't tell whether it still has the same one. It is wanted from
+    /// its start, and is cut off again, as [`Why::OtherImage`], if what the disk has already is another.
+    ///
+    /// # Errors
+    ///
+    /// It can't be asked for.
+    pub async fn finish_the_same(&self, name: Name) -> Result<Changing<S>, NotAnswered> {
+        self.changing(
+            name,
+            disks::Resume {
+                name: name.0,
+                finish: true,
+                check: true,
+            },
+        )
+        .await
+    }
+
+    /// Has a change that was cut off reversed, so that the disk has what it had.
+    ///
+    /// # Errors
+    ///
+    /// It can't be asked for.
+    pub async fn reverse(&self, name: Name) -> Result<Changing<S>, NotAnswered> {
+        self.changing(
+            name,
+            disks::Resume {
+                name: name.0,
+                finish: false,
+                check: false,
+            },
+        )
+        .await
+    }
+
+    /// Asks what becomes, or became, of a change.
+    ///
+    /// # Errors
+    ///
+    /// It can't be asked for.
+    pub async fn follow(&self, name: Name) -> Result<Changing<S>, NotAnswered> {
+        self.changing(name, disks::Await { name: name.0 }).await
+    }
+
+    async fn changing(
+        &self,
+        name: Name,
+        asked: impl Into<change::Change>,
+    ) -> Result<Changing<S>, NotAnswered> {
+        let said = self.kinds().change.open_awaited_when_room(asked, ()).await;
+        let said = said.map_err(|refusal| refused(&refusal))?;
+        let (kinds, id) = (self.kinds().clone(), said.id());
+        Ok(Changing {
+            kinds,
+            name,
+            said,
+            id,
+            over: Arc::default(),
+            wanted: 0,
+        })
+    }
+
+    /// Stops a change. One in its last step is finished all the same.
+    ///
+    /// # Errors
+    ///
+    /// The server is at work on none by that name.
+    pub async fn stop(&self, name: Name) -> Result<(), NotAnswered> {
+        self.settle(disks::Stop { name: name.0 }).await
+    }
+
+    /// Has the journal erase its record of a change that is over, once the application needs its outcome no more, or of one that was cut
+    /// off and is given up.
+    ///
+    /// # Errors
+    ///
+    /// It is under way, or the journal can't be reached.
+    pub async fn forget(&self, name: Name) -> Result<(), NotAnswered> {
+        self.settle(disks::Forget { name: name.0 }).await
+    }
+
+    async fn settle(&self, asked: impl Into<settle::Settle>) -> Result<(), NotAnswered> {
+        let said = self.kinds().settle.open_awaited_when_room(asked, ()).await;
+        match said.map_err(|refusal| refused(&refusal))?.next().await {
+            Next::Received(settle::Received::Ended) => Ok(()),
+            Next::Received(settle::Received::NotEnded(it)) => {
+                Err(NotAnswered::Refused(why(it.why, &it.text, it.at)?))
+            }
+            Next::End(end) => Err(over(&end)),
+        }
+    }
+
+    /// The changes that the server knows of.
+    ///
+    /// # Errors
+    ///
+    /// Why they can't be told, such as a journal that can't be reached.
+    pub async fn changes(&self) -> Result<Vec<Known>, NotAnswered> {
+        let said = self
+            .kinds()
+            .changes
+            .open_awaited_when_room(disks::Changes, ())
+            .await;
+        let (mut said, mut known) = (said.map_err(|refusal| refused(&refusal))?, Vec::new());
+        let read = |name, target: &[u8], change: &[u8], is| {
+            let (target, change) = (Target::from_bytes(target), Change::from_bytes(change));
+            let (target, change) = target.zip(change).ok_or(NotAnswered::Fault)?;
+            Ok(Known {
+                name: Name(name),
+                target,
+                change,
+                is,
+            })
+        };
+        // No server has so many disks.
+        for _ in 0..10_000 {
+            known.push(match said.next().await {
+                Next::Received(changes::Received::UnderWay(it)) => {
+                    read(it.name, &it.target, &it.change, Is::UnderWay)?
+                }
+                Next::Received(changes::Received::Over(it)) => {
+                    read(it.name, &it.target, &it.change, Is::Over)?
+                }
+                Next::Received(changes::Received::WasCutOff(it)) => {
+                    let why = why(it.why, &it.text, it.at)?;
+                    let is = Is::CutOff(CutOff {
+                        why,
+                        reversible: it.reversible,
+                        written: it.written,
+                        most: it.most,
+                    });
+                    read(it.name, &it.target, &it.change, is)?
+                }
+                Next::Received(changes::Received::Told) => return Ok(known),
+                Next::Received(changes::Received::Untold(it)) => {
+                    return Err(NotAnswered::Refused(why(it.why, &it.text, it.at)?));
+                }
+                Next::End(end) => return Err(over(&end)),
+            });
+        }
+        Err(NotAnswered::Fault)
+    }
+}
+
+impl<S: Session> Changing<S> {
+    /// What the change's name is.
+    #[must_use]
+    pub fn name(&self) -> Name {
+        self.name
+    }
+
+    /// What the change says next. The last is [`Said::Over`]. If this is dropped as it waits, nothing is lost.
+    ///
+    /// # Errors
+    ///
+    /// Why no more is said. The change can be going on.
+    pub async fn next(&mut self) -> Result<Said, NotAnswered> {
+        let said = match self.said.next().await {
+            Next::Received(said) => said,
+            Next::End(end) => {
+                self.over.store(true, Ordering::Relaxed);
+                return Err(over(&end));
+            }
+        };
+        let outcome = match said {
+            change::Received::Far(it) => {
+                return Ok(Said::Far {
+                    done: it.done,
+                    of: Some(it.of).filter(|&of| of > 0),
+                });
+            }
+            change::Received::Wants(it) => {
+                self.wanted = it.from;
+                return Ok(Said::Wants { from: it.from });
+            }
+            change::Received::Done(it) => Ok(Outcome::Done {
+                windows_checks: it.windows_checks,
+                restart: it.restart,
+            }),
+            change::Received::NotKnown(it) => why(it.why, &it.text, it.at).map(Outcome::NotKnown),
+            change::Received::NotDone(it) => why(it.why, &it.text, it.at).map(Outcome::NotDone),
+            change::Received::CutOff(it) => why(it.why, &it.text, it.at).map(|why| {
+                Outcome::CutOff(CutOff {
+                    why,
+                    reversible: it.reversible,
+                    written: it.written,
+                    most: it.most,
+                })
+            }),
+            change::Received::NoChange => Err(NotAnswered::NoChange),
+        };
+        self.over.store(true, Ordering::Relaxed);
+        outcome.map(Said::Over)
+    }
+
+    /// Waits for the outcome, and passes over all else. That is not for a disk image, which has to be given before there is one.
+    ///
+    /// # Errors
+    ///
+    /// Why there is none.
+    pub async fn outcome(&mut self) -> Result<Outcome, NotAnswered> {
+        loop {
+            if let Said::Over(outcome) = self.next().await? {
+                return Ok(outcome);
+            }
+        }
+    }
+
+    /// Begins to give the disk image that the server wants, from the place in it that [`Said::Wants`] says.
+    ///
+    /// # Errors
+    ///
+    /// It can't be begun.
+    pub async fn feed(&self) -> Result<Feeding, NotAnswered> {
+        let (pieces, taken) = mpsc::channel(1);
+        let asked = disks::Image {
+            name: self.name.0,
+            from: self.wanted,
+        };
+        let said = self
+            .kinds
+            .image
+            .open_awaited_when_room(asked, Mutex::new(Some(taken)))
+            .await;
+        let mut said = said.map_err(|refusal| refused(&refusal))?;
+        let (enough, all) = oneshot::channel();
+        tokio::spawn(async move {
+            // Until it has ended, since dropping it would leave what comes of it unknown.
+            let took = matches!(said.next().await, Next::Received(image::Received::Enough));
+            let _ = enough.send(took);
+        });
+        Ok(Feeding {
+            pieces,
+            all,
+            over: self.over.clone(),
+        })
+    }
+}
+
+/// A disk image on its way. Dropping it before [`Feeding::end`] says that no more of it can be had, and the change is cut off.
+pub struct Feeding {
+    pieces: mpsc::Sender<image::Sending>,
+    all: oneshot::Receiver<bool>,
+    over: Arc<AtomicBool>,
+}
+
+impl Feeding {
+    /// Gives the next bytes, once the server has taken most of those before.
+    ///
+    /// # Errors
+    ///
+    /// The server takes no more. The change says why.
+    pub async fn give(&mut self, bytes: &[u8]) -> Result<(), NotAnswered> {
+        for piece in bytes.chunks(PIECE) {
+            if self.over.load(Ordering::Relaxed) {
+                return Err(NotAnswered::Lost);
+            }
+            let piece = disks::Bytes {
+                bytes: piece.to_vec(),
+            }
+            .into();
+            self.pieces
+                .send(piece)
+                .await
+                .map_err(|_| NotAnswered::Lost)?;
+        }
+        Ok(())
+    }
+
+    /// Says that this was all of it. The change goes on until it has checked it.
+    ///
+    /// # Errors
+    ///
+    /// The server takes no more. The change says why.
+    pub async fn end(self) -> Result<(), NotAnswered> {
+        let sent = self.pieces.send(image::Sending::All).await;
+        sent.map_err(|_| NotAnswered::Lost)?;
+        if self.all.await == Ok(true) {
+            Ok(())
+        } else {
+            Err(NotAnswered::Lost)
+        }
+    }
+}
+
+/// What a person can be told of what has a disk in use.
+impl fmt::Display for Use {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Why::InUse(self.clone()).fmt(f)
+    }
+}

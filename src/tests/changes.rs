@@ -1,0 +1,1985 @@
+// SPDX-License-Identifier: BUSL-1.1
+//! Whole changes, on disks that are files of a computer that is made up, with a journal in a folder.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::{fs, io};
+
+use tokio::sync::mpsc;
+
+use super::MIB;
+use super::made::{Computer, fill, parts, text, tool, write};
+use crate::changer::{ByName, Changer, Fed, Work};
+use crate::engine::Way;
+use crate::linux::Linux;
+use crate::{
+    Change, CutOff, Disk, FolderJournal, Format, Has, Holds, Journal, Name, Outcome, Table, Use,
+    Why,
+};
+
+const DONE: Outcome = Outcome::Done {
+    windows_checks: false,
+    restart: false,
+};
+
+/// A journal that can be cut off: it takes so many more records, and then nothing.
+struct Cut {
+    journal: FolderJournal,
+    left: Mutex<Option<usize>>,
+    /// Set once it was reached for after that.
+    waited: AtomicBool,
+}
+
+impl Journal for Cut {
+    fn changes(&self) -> io::Result<Vec<Name>> {
+        self.journal.changes()
+    }
+    fn records(&self, change: Name) -> io::Result<Vec<Vec<u8>>> {
+        self.journal.records(change)
+    }
+    fn add(&self, change: Name, record: &[u8]) -> io::Result<()> {
+        let mut left = self.left.lock().expect("unpoisoned");
+        if *left == Some(0) {
+            self.waited.store(true, Ordering::SeqCst);
+            return Err(io::Error::other("out of reach"));
+        }
+        *left = left.map(|left| left - 1);
+        self.journal.add(change, record)
+    }
+    fn erase(&self, change: Name) -> io::Result<()> {
+        self.journal.erase(change)
+    }
+}
+
+/// A journal that counts how often it was asked what it has of a change.
+struct Looked {
+    journal: FolderJournal,
+    looks: AtomicUsize,
+}
+
+impl Journal for Looked {
+    fn changes(&self) -> io::Result<Vec<Name>> {
+        self.journal.changes()
+    }
+    fn records(&self, change: Name) -> io::Result<Vec<Vec<u8>>> {
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        self.journal.records(change)
+    }
+    fn add(&self, change: Name, record: &[u8]) -> io::Result<()> {
+        self.journal.add(change, record)
+    }
+    fn erase(&self, change: Name) -> io::Result<()> {
+        self.journal.erase(change)
+    }
+}
+
+/// A computer with a disk, and what changes it.
+struct Bench {
+    computer: Computer,
+    disk: PathBuf,
+    /// In a folder that is on a disk, as the journal wants.
+    kept: tempfile::TempDir,
+    /// What the tests themselves write, which can be in memory.
+    scratch: tempfile::TempDir,
+    changer: Arc<Changer>,
+    journal: Arc<Cut>,
+}
+
+impl Bench {
+    fn new(mib: u64) -> Self {
+        Self::with(mib, |_, _| None)
+    }
+
+    fn with(
+        mib: u64,
+        protects: impl Fn(&Disk, Option<&crate::Part>) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        let computer = Computer::new();
+        let disk = computer.disk("sda", mib, "ata1/x");
+        computer.put("sys/block/sda/serial", "S1");
+        let kept = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("a folder");
+        let linux = Arc::new(Linux::at(computer.path()));
+        let changer = Arc::new(Changer::new(
+            linux,
+            Arc::new(protects),
+            256 * MIB,
+            kept.path().to_owned(),
+        ));
+        let journal = Arc::new(Cut {
+            journal: FolderJournal::at(kept.path().join("journal")).expect("a journal"),
+            left: Mutex::new(None),
+            waited: AtomicBool::new(false),
+        });
+        changer.attach(Some(journal.clone()));
+        Self {
+            computer,
+            disk,
+            kept,
+            scratch: tempfile::tempdir().expect("a folder"),
+            changer,
+            journal,
+        }
+    }
+
+    /// The server's program starts again.
+    fn restart(&mut self) {
+        let linux = Arc::new(Linux::at(self.computer.path()));
+        self.changer = Arc::new(Changer::new(
+            linux,
+            Arc::new(|_, _| None),
+            256 * MIB,
+            self.kept.path().to_owned(),
+        ));
+        let journal = FolderJournal::at(self.kept.path().join("journal")).expect("a journal");
+        self.journal = Arc::new(Cut {
+            journal,
+            left: Mutex::new(None),
+            waited: AtomicBool::new(false),
+        });
+        self.changer.attach(Some(self.journal.clone()));
+    }
+
+    async fn disk(&self) -> Disk {
+        self.computer.only().await
+    }
+
+    async fn start(&self, change: Change) -> (Name, Arc<Work>, mpsc::Sender<Fed>) {
+        let name = Name::new();
+        let work = self.changer.begin(name, self.disk().await.target(), change);
+        let feed = work.feed.clone();
+        (name, work, feed)
+    }
+
+    async fn make(&self, change: Change) -> Outcome {
+        let (name, work, _feed) = self.start(change).await;
+        let outcome = ended(&work).await;
+        if !matches!(outcome, Outcome::CutOff(_)) {
+            self.changer.forget(name).expect("told");
+            assert!(!self.journal.changes().expect("read").contains(&name));
+        }
+        outcome
+    }
+
+    async fn go_on(&self, name: Name, way: Way) -> Outcome {
+        ended(&self.changer.go_on(name, way, false).expect("goes on")).await
+    }
+
+    /// Has the journal take only `records` more, begins `change`, and has the program end once it waits for the journal.
+    async fn cut_after(&mut self, records: usize, change: Change) -> Name {
+        *self.journal.left.lock().expect("unpoisoned") = Some(records);
+        let (name, work, _feed) = self.start(change).await;
+        while !self.journal.waited.load(Ordering::SeqCst) {
+            assert!(work.outcome.borrow().is_none(), "it ended first");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        self.restart();
+        name
+    }
+
+    fn image(&self) -> Vec<u8> {
+        fs::read(&self.disk).expect("read")
+    }
+
+    /// Whether each filesystem of a part is whole, with the file `a` in it.
+    fn has_file(&self, kind: Format, (start, length): (u64, u64)) -> bool {
+        let part = self.scratch.path().join("part");
+        fs::write(
+            &part,
+            &self.image()[start as usize..(start + length) as usize],
+        )
+        .expect("written");
+        let (get, check): (&[&str], &[&str]) = match kind {
+            Format::Ntfs => (
+                &["ntfscat", "-f", text(&part), "a"],
+                &["ntfsresize", "-f", "-i", text(&part)],
+            ),
+            _ => (
+                &["debugfs", "-R", "cat a", text(&part)],
+                &["e2fsck", "-fn", text(&part)],
+            ),
+        };
+        let whole = tool(check[0], &check[1..]).status.success();
+        whole && tool(get[0], &get[1..]).stdout == file()
+    }
+}
+
+async fn ended(work: &Work) -> Outcome {
+    let mut outcome = work.outcome.subscribe();
+    outcome
+        .wait_for(Option::is_some)
+        .await
+        .expect("ends")
+        .clone()
+        .expect("some")
+}
+
+/// Six MiB of a file.
+fn file() -> Vec<u8> {
+    (0..6 * MIB).map(|n| (n % 253) as u8).collect()
+}
+
+fn put_file(kind: Format, disk: &Path, at: u64, mib: u64) {
+    let from = tempfile::NamedTempFile::new().expect("a file");
+    fs::write(from.path(), file()).expect("written");
+    let made = tempfile::NamedTempFile::new().expect("a file");
+    made.as_file().set_len(mib * MIB).expect("made");
+    let (made, from) = (text(made.path()), text(from.path()));
+    let done = match kind {
+        Format::Ntfs => {
+            assert!(tool("mkntfs", &["-F", "-Q", "-q", made]).status.success());
+            tool("ntfscp", &["-f", "-q", made, from, "a"])
+        }
+        _ => {
+            assert!(tool("mke2fs", &["-q", "-t", "ext4", made]).status.success());
+            tool("debugfs", &["-w", "-R", &format!("write {from} a"), made])
+        }
+    };
+    assert!(done.status.success());
+    write(disk, at, &fs::read(made).expect("read"));
+}
+
+/// An ext4 filesystem in which the file `a` lies past the first 40 MiB: what was before it is deleted.
+fn put_file_at_the_end(disk: &Path, at: u64, mib: u64) {
+    let folder = tempfile::tempdir().expect("a folder");
+    let [made, from, other] = ["made", "from", "other"].map(|name| folder.path().join(name));
+    fs::write(&from, file()).expect("written");
+    fs::write(&other, vec![1; 42 * MIB as usize]).expect("written");
+    fs::File::create(&made)
+        .and_then(|made| made.set_len(mib * MIB))
+        .expect("made");
+    assert!(
+        tool("mke2fs", &["-q", "-t", "ext4", text(&made)])
+            .status
+            .success()
+    );
+    for ask in [
+        format!("write {} b", text(&other)),
+        format!("write {} a", text(&from)),
+        "rm b".to_owned(),
+    ] {
+        assert!(
+            tool("debugfs", &["-w", "-R", &ask, text(&made)])
+                .status
+                .success()
+        );
+    }
+    write(disk, at, &fs::read(&made).expect("read"));
+}
+
+fn make(start: u64, length: u64, format: Option<Format>) -> Change {
+    Change::Make {
+        start: start * MIB,
+        length: length * MIB,
+        format,
+        name: "New".to_owned(),
+    }
+}
+
+fn kind(holds: &Holds) -> &str {
+    match holds {
+        Holds::Filesystem { kind, .. } => kind,
+        _ => "",
+    }
+}
+
+/// The table as the tool that people use reads it, which says if anything is wrong with it.
+fn verified(disk: &Path) {
+    let said = tool("sgdisk", &["-v", text(disk)]);
+    let said = String::from_utf8_lossy(&said.stdout).into_owned();
+    assert!(said.contains("No problems found"), "{said}");
+}
+
+#[tokio::test]
+async fn parts_are_made_and_deleted_and_the_table_is_whole() {
+    let bench = Bench::new(100);
+    assert_eq!(bench.disk().await.has, Has::Whole(Holds::Empty));
+    assert_eq!(bench.make(make(1, 10, Some(Format::Fat))).await, DONE);
+    verified(&bench.disk);
+    assert_eq!(bench.make(make(20, 30, Some(Format::Ext4))).await, DONE);
+    assert_eq!(bench.make(make(11, 9, Some(Format::Ntfs))).await, DONE);
+    assert_eq!(bench.make(make(60, 1, None)).await, DONE);
+    verified(&bench.disk);
+    let disk = bench.disk().await;
+    let (table, each, free) = parts(&disk);
+    let each: Vec<_> = each
+        .iter()
+        .map(|part| {
+            (
+                part.number,
+                part.start / MIB,
+                part.length / MIB,
+                kind(&part.holds),
+            )
+        })
+        .collect();
+    assert_eq!(table, Table::Gpt);
+    assert_eq!(
+        each,
+        [
+            (1, 1, 10, "fat"),
+            (3, 11, 9, "ntfs"),
+            (2, 20, 30, "ext4"),
+            (4, 60, 1, "")
+        ]
+    );
+    assert_eq!(free, [(50, 10), (61, 38)]);
+    assert_eq!(disk.part(4).expect("there").holds, Holds::Empty);
+    assert_eq!(disk.part(2).expect("there").name, "New");
+
+    let before = bench.image();
+    assert_eq!(bench.make(Change::Delete { number: 3 }).await, DONE);
+    verified(&bench.disk);
+    let disk = bench.disk().await;
+    assert_eq!(
+        parts(&disk)
+            .1
+            .iter()
+            .map(|part| part.number)
+            .collect::<Vec<_>>(),
+        [1, 2, 4]
+    );
+    // Only the table was written.
+    let end = 99 * MIB as usize;
+    assert!(before[MIB as usize..end] == bench.image()[MIB as usize..end]);
+    // The next one takes its number.
+    assert_eq!(bench.make(make(12, 2, None)).await, DONE);
+    assert_eq!(bench.disk().await.part(3).expect("there").start, 12 * MIB);
+}
+
+#[tokio::test]
+async fn a_part_is_made_smaller_and_larger_with_what_is_on_it() {
+    for format in [Format::Ntfs, Format::Ext4] {
+        let bench = Bench::new(100);
+        assert_eq!(bench.make(make(2, 60, None)).await, DONE);
+        put_file(format, &bench.disk, 2 * MIB, 60);
+        let target = bench.disk().await.target();
+        let (least, most) = bench.changer.range(&target, 1).expect("a range");
+        assert!(
+            (6 * MIB..40 * MIB).contains(&least) && least % MIB == 0,
+            "{least}"
+        );
+        assert_eq!(most, 97 * MIB);
+        assert_eq!(
+            bench
+                .make(Change::Resize {
+                    number: 1,
+                    length: 4 * MIB
+                })
+                .await,
+            Outcome::NotDone(Why::NoRoom)
+        );
+
+        if format == Format::Ext4 {
+            put_file_at_the_end(&bench.disk, 2 * MIB, 60);
+        }
+        let (name, work, _feed) = bench
+            .start(Change::Resize {
+                number: 1,
+                length: 40 * MIB,
+            })
+            .await;
+        let done = ended(&work).await;
+        bench.changer.forget(name).expect("told");
+        let (moved, of) = work.progress();
+        // What lies past the new end is moved, and how far that is, is told.
+        assert!(
+            format != Format::Ext4 || moved >= 6 * MIB && of >= 6 * MIB,
+            "{moved} of {of}"
+        );
+        assert_eq!(
+            done,
+            Outcome::Done {
+                windows_checks: format == Format::Ntfs,
+                restart: false
+            }
+        );
+        verified(&bench.disk);
+        assert_eq!(parts(&bench.disk().await).2, [(1, 1), (42, 57)]);
+        assert!(bench.has_file(format, (2 * MIB, 40 * MIB)));
+        let larger = Change::Resize {
+            number: 1,
+            length: 90 * MIB,
+        };
+        if format == Format::Ntfs {
+            // Windows has to have started.
+            assert_eq!(bench.make(larger).await, Outcome::NotDone(Why::Unchecked));
+        } else {
+            assert_eq!(bench.make(larger).await, DONE);
+            verified(&bench.disk);
+            assert!(bench.has_file(format, (2 * MIB, 90 * MIB)));
+            let size = tool(
+                "dumpe2fs",
+                &["-h", text(&bench.scratch.path().join("part"))],
+            );
+            assert!(
+                String::from_utf8_lossy(&size.stdout).contains("Block count:              23040")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_resize_that_is_cut_off_leaves_all_as_it_was_or_is_finished_or_reversed() {
+    let length = 40 * MIB;
+    for format in [Format::Ntfs, Format::Ext4] {
+        for (records, way) in [(1, None), (2, Some(Way::Finish)), (2, Some(Way::Reverse))] {
+            let mut bench = Bench::new(80);
+            assert_eq!(bench.make(make(2, 60, None)).await, DONE);
+            put_file(format, &bench.disk, 2 * MIB, 60);
+            let before = bench.disk().await;
+            let name = bench
+                .cut_after(records, Change::Resize { number: 1, length })
+                .await;
+            let left = bench.changer.left_over().expect("read");
+            assert_eq!((left.len(), left[0].0), (1, name));
+            let Some(way) = way else {
+                // The tool had done all of it, and nothing of that counts.
+                assert_eq!(left[0].3, Outcome::NotDone(Why::Stopped));
+                assert_eq!(bench.disk().await, before);
+                assert!(bench.has_file(format, (2 * MIB, 60 * MIB)));
+                continue;
+            };
+            let Outcome::CutOff(CutOff {
+                reversible: true, ..
+            }) = left[0].3
+            else {
+                panic!("{left:?}")
+            };
+            // Nothing else is done to that disk meanwhile.
+            assert_eq!(
+                bench.make(make(70, 2, None)).await,
+                Outcome::NotDone(Why::Busy)
+            );
+            let over = bench.go_on(name, way).await;
+            let now = bench.disk().await;
+            if way == Way::Finish {
+                assert!(matches!(over, Outcome::Done { .. }), "{over:?}");
+                assert!(bench.has_file(format, (2 * MIB, length)));
+                assert_eq!(now.part(1).expect("there").length, length);
+            } else {
+                assert_eq!(over, Outcome::NotDone(Why::Stopped));
+                assert!(bench.has_file(format, (2 * MIB, 60 * MIB)));
+                assert_eq!(now, before);
+            }
+            verified(&bench.disk);
+            // It is asked again by its name, and then forgotten.
+            assert_eq!(
+                bench.changer.outcome(name).expect("read").expect("there").2,
+                over
+            );
+            bench.changer.forget(name).expect("forgotten");
+            assert_eq!(bench.changer.outcome(name).expect("read"), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn formatting_leaves_nothing_of_what_was_there() {
+    let bench = Bench::new(80);
+    assert_eq!(bench.make(make(2, 40, None)).await, DONE);
+    for (format, is) in [
+        (Format::Ntfs, "ntfs"),
+        (Format::Ext4, "ext4"),
+        (Format::Fat, "fat"),
+    ] {
+        let before = bench.image();
+        let change = Change::Format {
+            number: Some(1),
+            format: Some(format),
+            name: "DATA".to_owned(),
+        };
+        assert_eq!(bench.make(change).await, DONE);
+        assert_eq!(kind(&bench.disk().await.part(1).expect("there").holds), is);
+        let after = bench.image();
+        assert!(before[..2 * MIB as usize] == after[..2 * MIB as usize]);
+        assert!(before[42 * MIB as usize..] == after[42 * MIB as usize..]);
+        let part = bench.scratch.path().join("part");
+        fs::write(&part, &after[2 * MIB as usize..42 * MIB as usize]).expect("written");
+        let check: &[&str] = match format {
+            Format::Ntfs => &["ntfsresize", "-i"],
+            Format::Ext4 => &["e2fsck", "-fn"],
+            Format::Fat => &["fsck.fat", "-n"],
+        };
+        let said = tool(check[0], &[check[1], text(&part)]);
+        assert!(
+            said.status.success(),
+            "{}",
+            String::from_utf8_lossy(&said.stdout)
+        );
+        // Only one kind of thing is known there.
+        let kinds = tool("wipefs", &[text(&part)]);
+        let kinds = String::from_utf8_lossy(&kinds.stdout)
+            .lines()
+            .skip(1)
+            .filter(|line| !line.contains(is) && !line.contains("dos"))
+            .count();
+        assert!(kinds == 0 || format == Format::Fat);
+    }
+    let whole = Change::Format {
+        number: None,
+        format: None,
+        name: String::new(),
+    };
+    assert_eq!(bench.make(whole).await, DONE);
+    verified(&bench.disk);
+    let disk = bench.disk().await;
+    assert_eq!((parts(&disk).1.len(), parts(&disk).2), (0, vec![(1, 78)]));
+}
+
+/// A disk image of a system: a table with one part.
+fn system(mib: u64) -> Vec<u8> {
+    let image = tempfile::NamedTempFile::new().expect("a file");
+    image.as_file().set_len(mib * MIB).expect("made");
+    super::made::run(
+        "sfdisk",
+        &["-q", text(image.path())],
+        "label: gpt\nstart=2048, size=20480\n",
+    );
+    fill(
+        image.path(),
+        MIB,
+        10,
+        "mke2fs",
+        &["-q", "-t", "ext4", "-L", "system"],
+    );
+    let mut bytes = fs::read(image.path()).expect("read");
+    let filled = 12 * MIB as usize..((mib - 1) * MIB) as usize;
+    bytes[filled]
+        .iter_mut()
+        .zip(0_u64..)
+        .for_each(|(byte, n)| *byte = (n % 247) as u8);
+    bytes
+}
+
+async fn feed(feed: &mpsc::Sender<Fed>, bytes: &[u8]) {
+    feed_from(feed, 0, bytes).await;
+}
+
+/// Gives a disk image from a place in it on. `bytes` is what comes from there.
+async fn feed_from(feed: &mpsc::Sender<Fed>, from: u64, bytes: &[u8]) {
+    for (n, bytes) in bytes.chunks(300_000).enumerate() {
+        let at = from + n as u64 * 300_000;
+        if feed.send(Fed::Bytes(at, bytes.to_vec())).await.is_err() {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_disk_image_is_written_and_the_rest_of_the_disk_can_be_used() {
+    let image = system(45);
+    let bench = Bench::new(80);
+    // It doesn't reach the end of the disk, where something marks what was there.
+    write(&bench.disk, 80 * MIB - 65536, &[7; 65536]);
+    let change = Change::Image {
+        number: None,
+        length: Some(image.len() as u64),
+        mark: b"v1".to_vec(),
+    };
+    let (name, work, sender) = bench.start(change).await;
+    feed(&sender, &image).await;
+    sender
+        .send(Fed::All(0, image.len() as u64))
+        .await
+        .expect("taken");
+    assert_eq!(ended(&work).await, DONE);
+    assert_eq!(work.progress(), (45 * MIB, 45 * MIB));
+    bench.changer.forget(name).expect("told");
+    assert!(bench.image()[..image.len()] == image);
+    assert!(
+        bench.image()[79 * MIB as usize..]
+            .iter()
+            .all(|&byte| byte == 0)
+    );
+    assert!(bench.image()[image.len()..].iter().all(|&byte| byte == 0));
+    let disk = bench.disk().await;
+    assert_eq!(parts(&disk).2, [(11, 68)]);
+    // The table is fitted to the disk as the next part is made.
+    assert_eq!(bench.make(make(50, 29, Some(Format::Ext4))).await, DONE);
+    verified(&bench.disk);
+    let grown = Change::Resize {
+        number: 1,
+        length: 20 * MIB,
+    };
+    assert_eq!(bench.make(grown).await, DONE);
+    verified(&bench.disk);
+}
+
+#[tokio::test]
+async fn a_disk_image_that_was_cut_off_goes_on_from_there() {
+    let image = system(45);
+    let mut bench = Bench::new(80);
+    let change = Change::Image {
+        number: None,
+        length: Some(image.len() as u64),
+        mark: Vec::new(),
+    };
+    let (name, work, sender) = bench.start(change).await;
+    feed(&sender, &image[..36 * MIB as usize]).await;
+    while work.progress().0 < 32 * MIB {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    sender.send(Fed::Gone(0)).await.expect("taken");
+    let cut = Outcome::CutOff(CutOff {
+        why: Why::Stopped,
+        reversible: false,
+        written: 32 * MIB,
+        most: 32 * MIB,
+    });
+    assert_eq!(ended(&work).await, cut);
+    // It isn't taken for anything else, and nothing past what was said was written.
+    assert_eq!(bench.disk().await.has, Has::Whole(Holds::CutOff(name)));
+    assert!(
+        bench.image()[33 * MIB as usize..79 * MIB as usize]
+            .iter()
+            .all(|&byte| byte == 0)
+    );
+    bench.restart();
+    let work = bench
+        .changer
+        .go_on(name, Way::Finish, false)
+        .expect("goes on");
+    let sender = work.feed.clone();
+    let mut wants = work.wants.subscribe();
+    let from = wants
+        .wait_for(Option::is_some)
+        .await
+        .expect("wanted")
+        .expect("some");
+    assert_eq!(from, 32 * MIB);
+    feed_from(&sender, from, &image[from as usize..]).await;
+    sender
+        .send(Fed::All(0, image.len() as u64))
+        .await
+        .expect("taken");
+    assert_eq!(ended(&work).await, DONE);
+    assert!(bench.image()[..image.len()] == image);
+}
+
+#[tokio::test]
+async fn a_disk_image_that_is_not_as_it_was_said_is_not_done_or_cut_off() {
+    let image = system(20);
+    let write = async |length: Option<u64>, sent: &[u8], all: bool| {
+        let bench = Bench::new(30);
+        let before = bench.image();
+        let (_, work, sender) = bench
+            .start(Change::Image {
+                number: None,
+                length,
+                mark: Vec::new(),
+            })
+            .await;
+        feed(&sender, sent).await;
+        if all {
+            let _ = sender.send(Fed::All(0, sent.len() as u64)).await;
+        }
+        let _ = sender.send(Fed::Gone(0)).await;
+        (ended(&work).await, bench.image() == before)
+    };
+    // The first stretch hadn't come whole, so nothing was erased.
+    let short = write(Some(MIB), &image[..4096], true).await;
+    assert_eq!(short, (Outcome::NotDone(Why::OtherImage), true));
+    assert_eq!(
+        write(Some(31 * MIB), &[], true).await,
+        (Outcome::NotDone(Why::NoRoom), true)
+    );
+    assert_eq!(
+        write(None, &image[..4096], false).await,
+        (Outcome::NotDone(Why::Stopped), true)
+    );
+    let (outcome, _) = write(Some(18 * MIB), &image, true).await;
+    assert!(
+        matches!(
+            outcome,
+            Outcome::CutOff(CutOff {
+                why: Why::OtherImage,
+                ..
+            })
+        ),
+        "{outcome:?}"
+    );
+    let long = [&image[..], &image[..]].concat();
+    let (outcome, _) = write(None, &long, true).await;
+    assert!(
+        matches!(
+            outcome,
+            Outcome::CutOff(CutOff {
+                why: Why::NoRoom,
+                ..
+            })
+        ),
+        "{outcome:?}"
+    );
+    let mut other = image.clone();
+    other.copy_within(512..1024, 4096);
+    other[512..1024].fill(0);
+    assert_eq!(
+        write(None, &other, true).await,
+        (Outcome::NotDone(Why::Missized), true)
+    );
+    assert_eq!(write(None, &image, true).await.0, DONE);
+}
+
+#[tokio::test]
+async fn what_is_in_the_way_is_said_and_nothing_is_changed() {
+    let bench = Bench::with(60, |_, part| {
+        part.filter(|part| part.number == 2)
+            .map(|_| "the rescue runs from it".to_owned())
+    });
+    for change in [
+        make(2, 10, Some(Format::Ext4)),
+        make(12, 10, None),
+        make(22, 10, None),
+    ] {
+        assert_eq!(bench.make(change).await, DONE);
+    }
+    let numbers = |path: &str, text: &str| bench.computer.put(path, text);
+    bench.computer.part("sda", "sda1", 2 * MIB, "8:1");
+    numbers(
+        "proc/self/mountinfo",
+        "1 1 8:1 / /mnt rw - ext4 /dev/sda1 rw\n",
+    );
+    fs::copy(&bench.disk, bench.computer.path().join("dev/sda1")).expect("copied");
+    let before = bench.image();
+    let not = async |change: Change, why: Why| {
+        assert_eq!(bench.make(change).await, Outcome::NotDone(why))
+    };
+    let whole = || Change::Format {
+        number: None,
+        format: None,
+        name: String::new(),
+    };
+    not(
+        Change::Delete { number: 1 },
+        Why::InUse(Use::Mounted("/mnt".to_owned())),
+    )
+    .await;
+    not(whole(), Why::InUse(Use::Mounted("/mnt".to_owned()))).await;
+    not(Change::Delete { number: 9 }, Why::NoPart).await;
+    not(
+        Change::Resize {
+            number: 3,
+            length: 5 * MIB,
+        },
+        Why::NotResizable,
+    )
+    .await;
+    not(Change::Discard { number: 3 }, Why::NotAsleep).await;
+    not(make(30, 5, None), Why::NoRoom).await;
+    let protected = || Why::Protected("the rescue runs from it".to_owned());
+    not(Change::Delete { number: 2 }, protected()).await;
+    numbers("proc/self/mountinfo", "");
+    not(whole(), protected()).await;
+    // The disk is another one than the person saw.
+    let old = bench.disk().await.target();
+    assert_eq!(bench.make(Change::Delete { number: 3 }).await, DONE);
+    let work = bench
+        .changer
+        .begin(Name::new(), old, Change::Delete { number: 1 });
+    assert_eq!(ended(&work).await, Outcome::NotDone(Why::Changed));
+    assert!(
+        before[MIB as usize..59 * MIB as usize] == bench.image()[MIB as usize..59 * MIB as usize]
+    );
+    bench.changer.attach(None);
+    not_without_a_journal(&bench).await;
+}
+
+async fn not_without_a_journal(bench: &Bench) {
+    let (name, work, _feed) = bench.start(Change::Delete { number: 1 }).await;
+    // It can have been begun before, so this isn't kept as what came of it.
+    assert_eq!(ended(&work).await, Outcome::NotKnown(Why::NoJournal));
+    assert!(bench.changer.work(name).is_none());
+}
+
+#[tokio::test]
+async fn a_linux_that_is_asleep_keeps_its_disk_until_its_sleep_is_discarded() {
+    let bench = Bench::new(60);
+    assert_eq!(bench.make(make(2, 10, None)).await, DONE);
+    assert_eq!(bench.make(make(12, 10, None)).await, DONE);
+    fill(&bench.disk, 2 * MIB, 10, "mkswap", &[]);
+    let awake = bench.image();
+    write(&bench.disk, 2 * MIB + 4086, b"S1SUSPEND\0");
+    assert_eq!(
+        bench.make(Change::Delete { number: 2 }).await,
+        Outcome::NotDone(Why::Asleep)
+    );
+    assert_eq!(bench.make(Change::Discard { number: 1 }).await, DONE);
+    assert!(bench.image() == awake);
+    assert_eq!(bench.make(Change::Delete { number: 2 }).await, DONE);
+}
+
+#[tokio::test]
+async fn a_windows_that_is_asleep_keeps_its_disk_until_its_sleep_is_discarded() {
+    let bench = Bench::new(80);
+    assert_eq!(bench.make(make(2, 60, None)).await, DONE);
+    put_file(Format::Ntfs, &bench.disk, 2 * MIB, 60);
+    let (part, sleep) = (
+        bench.scratch.path().join("part"),
+        bench.scratch.path().join("sleep"),
+    );
+    fs::write(&part, &bench.image()[2 * MIB as usize..62 * MIB as usize]).expect("written");
+    fs::write(&sleep, [&b"hibr"[..], &[7; 100_000]].concat()).expect("written");
+    assert!(
+        tool(
+            "ntfscp",
+            &["-f", "-q", text(&part), text(&sleep), "hiberfil.sys"]
+        )
+        .status
+        .success()
+    );
+    write(&bench.disk, 2 * MIB, &fs::read(&part).expect("read"));
+    let asleep = bench.image();
+
+    let resize = || Change::Resize {
+        number: 1,
+        length: 40 * MIB,
+    };
+    assert_eq!(bench.make(resize()).await, Outcome::NotDone(Why::Asleep));
+    assert_eq!(
+        bench.make(make(70, 5, None)).await,
+        Outcome::NotDone(Why::Asleep)
+    );
+    assert_eq!(bench.make(Change::Discard { number: 1 }).await, DONE);
+    assert!(bench.has_file(Format::Ntfs, (2 * MIB, 60 * MIB)));
+    assert_eq!(
+        bench.make(Change::Discard { number: 1 }).await,
+        Outcome::NotDone(Why::NotAsleep)
+    );
+    assert!(matches!(bench.make(resize()).await, Outcome::Done { .. }));
+    assert!(bench.has_file(Format::Ntfs, (2 * MIB, 40 * MIB)));
+
+    // Another part beside it is kept from every change, and what it sleeps on can be erased.
+    let beside = || {
+        write(&bench.disk, 0, &asleep);
+        put_file(Format::Ntfs, &bench.disk, 65 * MIB, 10);
+        assert!(
+            tool("sgdisk", &["-n", "2:133120:153599", text(&bench.disk)])
+                .status
+                .success()
+        );
+    };
+    let format = |number| Change::Format {
+        number: Some(number),
+        format: Some(Format::Fat),
+        name: String::new(),
+    };
+    beside();
+    for change in [
+        format(2),
+        Change::Delete { number: 2 },
+        Change::Discard { number: 2 },
+    ] {
+        assert_eq!(bench.make(change).await, Outcome::NotDone(Why::Asleep));
+    }
+    for change in [format(1), Change::Delete { number: 1 }] {
+        beside();
+        assert_eq!(bench.make(change).await, DONE);
+        assert_eq!(bench.make(format(2)).await, DONE);
+    }
+}
+
+/// The kernel's own devices, for which this has to be root: `cargo test -- --ignored`, as root.
+#[tokio::test]
+#[ignore = "it needs root, and a loop device"]
+async fn a_disk_of_the_systems_own_is_changed_and_mounted() {
+    let kept = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("a folder");
+    let backing = kept.path().join("disk");
+    fs::File::create(&backing)
+        .expect("made")
+        .set_len(200 * MIB)
+        .expect("made");
+    let made = tool(
+        "losetup",
+        &["--find", "--show", "--partscan", text(&backing)],
+    );
+    let device = String::from_utf8(made.stdout)
+        .expect("text")
+        .trim()
+        .to_owned();
+    assert!(
+        !device.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let name = device.trim_start_matches("/dev/").to_owned();
+    let changer = Changer::new(
+        Arc::new(Linux::with_loops()),
+        Arc::new(|_, _| None),
+        256 * MIB,
+        kept.path().to_owned(),
+    );
+    let changer = Arc::new(changer);
+    changer.attach(Some(Arc::new(
+        FolderJournal::at(kept.path().join("journal")).expect("a journal"),
+    )));
+    let disk = async || {
+        let disks = super::listed(&crate::Server::of(Linux::with_loops()))
+            .await
+            .expect("listed");
+        disks
+            .into_iter()
+            .find(|disk| disk.name == name)
+            .expect("there")
+    };
+    let make = async |change: Change| {
+        let name = Name::new();
+        let outcome = ended(&changer.begin(name, disk().await.target(), change)).await;
+        changer.forget(name).expect("forgotten");
+        outcome
+    };
+    let mount = kept.path().join("mount");
+    fs::create_dir(&mount).expect("made");
+    let mounted = |number: u64, then: &dyn Fn(&Path)| {
+        let part = format!("{device}p{number}");
+        // Where udev runs, it reads the disk again once it was changed, and the part's device is gone for a moment.
+        let mut done = tool("mount", &[&part, text(&mount)]);
+        for _ in 0..50 {
+            if done.status.success() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            done = tool("mount", &[&part, text(&mount)]);
+        }
+        assert!(
+            done.status.success(),
+            "{}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+        then(&mount);
+    };
+    let unmount = || assert!(tool("umount", &[text(&mount)]).status.success());
+    let part = |start: u64, length: u64| Change::Make {
+        start: start * MIB,
+        length: length * MIB,
+        format: Some(Format::Ext4),
+        name: String::new(),
+    };
+    let went = async {
+        assert_eq!(make(part(1, 100)).await, DONE);
+        mounted(1, &|at| fs::write(at.join("a"), file()).expect("written"));
+        // While it is mounted it isn't changed, and the rest of the disk can be. The kernel sees the new part at once.
+        let not = make(Change::Resize {
+            number: 1,
+            length: 60 * MIB,
+        })
+        .await;
+        assert_eq!(
+            not,
+            Outcome::NotDone(Why::InUse(Use::Mounted(text(&mount).to_owned())))
+        );
+        assert_eq!(make(part(150, 20)).await, DONE);
+        unmount();
+        assert_eq!(
+            make(Change::Resize {
+                number: 1,
+                length: 60 * MIB
+            })
+            .await,
+            DONE
+        );
+        mounted(1, &|at| {
+            assert!(fs::read(at.join("a")).expect("read") == file())
+        });
+        unmount();
+        mounted(2, &|_| {});
+        unmount();
+        assert_eq!(
+            make(Change::Resize {
+                number: 1,
+                length: 140 * MIB
+            })
+            .await,
+            DONE
+        );
+        mounted(1, &|at| {
+            assert!(fs::read(at.join("a")).expect("read") == file())
+        });
+        unmount();
+        let format = Change::Format {
+            number: Some(1),
+            format: Some(Format::Ext4),
+            name: "empty".to_owned(),
+        };
+        assert_eq!(make(format).await, DONE);
+        mounted(1, &|at| assert!(!at.join("a").exists()));
+        unmount();
+        // The kernel remembers a disk apart from its parts, for as long as one of them is mounted.
+        assert_eq!(make(Change::Delete { number: 1 }).await, DONE);
+        assert_eq!(make(Change::Delete { number: 2 }).await, DONE);
+        assert_eq!(make(part(1, 20)).await, DONE);
+        let other = kept.path().join("other");
+        fs::create_dir(&other).expect("made");
+        assert!(
+            tool("mount", &[&format!("{device}p1"), text(&other)])
+                .status
+                .success()
+        );
+        assert_eq!(make(part(30, 150)).await, DONE);
+        mounted(2, &|at| {
+            (0..12).for_each(|n| fs::write(at.join(n.to_string()), file()).expect("written"))
+        });
+        unmount();
+        assert_eq!(
+            make(Change::Resize {
+                number: 2,
+                length: 110 * MIB
+            })
+            .await,
+            DONE
+        );
+        mounted(2, &|at| {
+            (0..12).for_each(|n| assert!(fs::read(at.join(n.to_string())).expect("read") == file()))
+        });
+        unmount();
+        assert!(tool("umount", &[text(&other)]).status.success());
+        // A disk image with a table of its own, whose part the kernel has at once.
+        let image = system(45);
+        let name = Name::new();
+        let change = Change::Image {
+            number: None,
+            length: Some(image.len() as u64),
+            mark: Vec::new(),
+        };
+        let work = changer.begin(name, disk().await.target(), change);
+        feed(&work.feed, &image).await;
+        work.feed
+            .send(Fed::All(0, image.len() as u64))
+            .await
+            .expect("taken");
+        assert_eq!(ended(&work).await, DONE);
+        changer.forget(name).expect("forgotten");
+        mounted(1, &|at| assert!(at.join("lost+found").exists()));
+        unmount();
+        assert!(!Path::new(&format!("{device}p2")).exists());
+    };
+    went.await;
+    assert!(tool("losetup", &["--detach", &device]).status.success());
+}
+
+#[tokio::test]
+async fn a_disk_image_that_is_finished_and_cut_off_again_can_still_be_finished() {
+    let image = system(45);
+    let bench = Bench::new(80);
+    let change = Change::Image {
+        number: None,
+        length: Some(image.len() as u64),
+        mark: Vec::new(),
+    };
+    let (name, work, sender) = bench.start(change).await;
+    feed(&sender, &image[..36 * MIB as usize]).await;
+    sender.send(Fed::Gone(0)).await.expect("taken");
+    assert!(matches!(ended(&work).await, Outcome::CutOff(_)));
+    let is_cut = |outcome: Outcome, why: Why| {
+        let cut = CutOff {
+            why,
+            reversible: false,
+            written: 32 * MIB,
+            most: 32 * MIB,
+        };
+        assert_eq!(outcome, Outcome::CutOff(cut));
+    };
+    // Nothing more comes, or it isn't the same one.
+    let work = bench
+        .changer
+        .go_on(name, Way::Finish, false)
+        .expect("goes on");
+    work.feed.send(Fed::Gone(0)).await.expect("taken");
+    is_cut(ended(&work).await, Why::Stopped);
+    let mut other = image.clone();
+    other[20 * MIB as usize] ^= 1;
+    let work = bench
+        .changer
+        .go_on(name, Way::Finish, true)
+        .expect("goes on");
+    feed(&work.feed, &other).await;
+    is_cut(ended(&work).await, Why::OtherImage);
+    // Why is still known, and it can't be reversed.
+    is_cut(
+        bench.changer.outcome(name).expect("read").expect("there").2,
+        Why::OtherImage,
+    );
+    is_cut(bench.go_on(name, Way::Reverse).await, Why::NotReversible);
+    assert_eq!(bench.disk().await.has, Has::Whole(Holds::CutOff(name)));
+    let work = bench
+        .changer
+        .go_on(name, Way::Finish, true)
+        .expect("goes on");
+    let mut wants = work.wants.subscribe();
+    assert_eq!(
+        *wants.wait_for(Option::is_some).await.expect("wanted"),
+        Some(0)
+    );
+    feed(&work.feed, &image).await;
+    work.feed
+        .send(Fed::All(0, image.len() as u64))
+        .await
+        .expect("taken");
+    assert_eq!(ended(&work).await, DONE);
+    assert!(bench.image()[..image.len()] == image);
+}
+
+#[tokio::test]
+async fn a_filesystem_that_was_not_closed_is_mended_first() {
+    let bench = Bench::new(80);
+    assert_eq!(bench.make(make(2, 60, None)).await, DONE);
+    put_file(Format::Ext4, &bench.disk, 2 * MIB, 60);
+    // Its state says that it is still in use.
+    let part = bench.scratch.path().join("part");
+    fs::write(&part, &bench.image()[2 * MIB as usize..62 * MIB as usize]).expect("written");
+    assert!(
+        tool("debugfs", &["-w", "-R", "ssv state 0", text(&part)])
+            .status
+            .success()
+    );
+    write(&bench.disk, 2 * MIB, &fs::read(&part).expect("read"));
+    let resize = || Change::Resize {
+        number: 1,
+        length: 40 * MIB,
+    };
+    assert_eq!(bench.make(resize()).await, Outcome::NotDone(Why::Unclosed));
+    let target = bench.disk().await.target();
+    assert_eq!(bench.changer.range(&target, 1), Err(Why::Unclosed));
+    assert_eq!(bench.make(Change::Mend { number: 1 }).await, DONE);
+    assert_eq!(bench.make(resize()).await, DONE);
+    assert!(bench.has_file(Format::Ext4, (2 * MIB, 40 * MIB)));
+}
+
+#[tokio::test]
+async fn a_format_that_was_over_is_not_done_again_on_what_was_written_since() {
+    let mut bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    let format = Change::Format {
+        number: Some(1),
+        format: Some(Format::Ext4),
+        name: String::new(),
+    };
+    // All but the last record, which says that it is done.
+    let name = bench.cut_after(3, format).await;
+    write(&bench.disk, 2 * MIB + 4096, b"a file since");
+    let over = bench.go_on(name, Way::Finish).await;
+    assert!(
+        matches!(
+            over,
+            Outcome::CutOff(CutOff {
+                why: Why::Disturbed { .. },
+                ..
+            })
+        ),
+        "{over:?}"
+    );
+    let written = &bench.image()[2 * MIB as usize + 4096..][..12];
+    assert_eq!(written, b"a file since");
+}
+
+#[tokio::test]
+async fn another_disk_that_looks_the_same_is_not_taken_for_one_that_was_not_erased() {
+    let mut bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    let format = Change::Format {
+        number: Some(1),
+        format: Some(Format::Ext4),
+        name: String::new(),
+    };
+    let before = bench.image();
+    let name = bench.cut_after(1, format).await;
+    let noted = bench.image();
+    // The one that is there now has no note, and isn't as it was.
+    fill(&bench.disk, 2 * MIB, 30, "mkntfs", &["-F", "-Q", "-q"]);
+    let over = bench.go_on(name, Way::Finish).await;
+    assert!(
+        matches!(
+            over,
+            Outcome::CutOff(CutOff {
+                why: Why::Disturbed { .. },
+                ..
+            })
+        ),
+        "{over:?}"
+    );
+    // One that is all as it was had nothing erased.
+    write(&bench.disk, 0, &before);
+    assert_eq!(
+        bench.go_on(name, Way::Finish).await,
+        Outcome::NotDone(Why::Stopped)
+    );
+    assert!(noted != before);
+}
+
+#[tokio::test]
+async fn a_part_that_is_mounted_by_now_is_not_taken_back() {
+    let mut bench = Bench::new(40);
+    let name = bench.cut_after(2, make(2, 30, Some(Format::Ext4))).await;
+    bench.computer.part("sda", "sda1", 2 * MIB, "8:1");
+    fs::copy(&bench.disk, bench.computer.path().join("dev/sda1")).expect("copied");
+    bench.computer.put(
+        "proc/self/mountinfo",
+        "1 1 8:1 / /mnt rw - ext4 /dev/sda1 rw\n",
+    );
+    let over = bench.go_on(name, Way::Reverse).await;
+    let in_use = Why::InUse(Use::Mounted("/mnt".to_owned()));
+    assert_eq!(
+        over,
+        Outcome::CutOff(CutOff {
+            why: in_use,
+            reversible: true,
+            written: 0,
+            most: 0
+        })
+    );
+    bench.computer.put("proc/self/mountinfo", "");
+    assert_eq!(
+        bench.go_on(name, Way::Reverse).await,
+        Outcome::NotDone(Why::Stopped)
+    );
+    assert_eq!(bench.disk().await.has, Has::Whole(Holds::Empty));
+}
+
+#[tokio::test]
+async fn a_change_waits_for_the_journal_that_it_was_begun_in() {
+    let bench = Bench::new(40);
+    *bench.journal.left.lock().expect("unpoisoned") = Some(1);
+    let (_, work, _feed) = bench.start(make(2, 30, None)).await;
+    while !bench.journal.waited.load(Ordering::SeqCst) {
+        assert!(work.outcome.borrow().is_none(), "it ended first");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let other = Arc::new(Looked {
+        journal: FolderJournal::at(bench.kept.path().join("other")).expect("a journal"),
+        looks: AtomicUsize::new(0),
+    });
+    bench.changer.attach(Some(other.clone()));
+    // It looks there for what it has told so far, finds nothing, and tells it nothing.
+    while other.looks.load(Ordering::SeqCst) < 2 {
+        assert!(work.outcome.borrow().is_none());
+        assert_eq!(other.changes().expect("read"), []);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(bench.image()[..MIB as usize].iter().all(|&byte| byte == 0));
+    *bench.journal.left.lock().expect("unpoisoned") = None;
+    bench.changer.attach(Some(bench.journal.clone()));
+    assert_eq!(ended(&work).await, DONE);
+}
+
+#[tokio::test]
+async fn nothing_is_gone_on_with_before_a_restart_and_one_that_waits_for_its_journal_ends() {
+    let mut bench = Bench::new(40);
+    let name = bench.cut_after(2, make(2, 30, None)).await;
+    bench.changer.close();
+    assert_eq!(
+        bench.changer.go_on(name, Way::Finish, false).map(drop),
+        Err(Why::Stopped)
+    );
+    bench.changer.open();
+    assert_eq!(bench.go_on(name, Way::Finish).await, DONE);
+    bench.changer.forget(name).expect("told");
+    *bench.journal.left.lock().expect("unpoisoned") = Some(1);
+    let (_, work, _feed) = bench.start(make(35, 2, None)).await;
+    while !bench.journal.waited.load(Ordering::SeqCst) {
+        assert!(work.outcome.borrow().is_none(), "it ended first");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    bench.changer.attach(None);
+    bench.changer.close();
+    assert!(!matches!(ended(&work).await, Outcome::Done { .. }));
+}
+
+#[tokio::test]
+async fn a_feed_of_an_earlier_session_adds_nothing_twice() {
+    let image = system(45);
+    let bench = Bench::new(80);
+    let change = Change::Image {
+        number: None,
+        length: Some(image.len() as u64),
+        mark: Vec::new(),
+    };
+    let (_, work, sender) = bench.start(change).await;
+    let old = work.new_feed();
+    feed(&sender, &image[..20 * MIB as usize]).await;
+    let new = work.new_feed();
+    // The new one begins before what had come, and the old one goes on, and is then lost.
+    feed_from(
+        &sender,
+        16 * MIB,
+        &image[16 * MIB as usize..30 * MIB as usize],
+    )
+    .await;
+    feed_from(
+        &sender,
+        20 * MIB,
+        &image[20 * MIB as usize..32 * MIB as usize],
+    )
+    .await;
+    sender.send(Fed::All(old, 5)).await.expect("taken");
+    sender.send(Fed::Gone(old)).await.expect("taken");
+    feed_from(&sender, 30 * MIB, &image[30 * MIB as usize..]).await;
+    sender
+        .send(Fed::All(new, image.len() as u64))
+        .await
+        .expect("taken");
+    assert_eq!(ended(&work).await, DONE);
+    assert!(bench.image()[..image.len()] == image);
+}
+
+#[tokio::test]
+async fn a_table_that_would_lose_something_is_left_alone() {
+    let odd = async |bench: &Bench, change: Change| {
+        let before = bench.image();
+        assert_eq!(bench.make(change).await, Outcome::NotDone(Why::OddTable));
+        assert!(bench.image() == before);
+    };
+    // Its entries are further on, with something before them.
+    let bench = Bench::new(40);
+    assert!(
+        tool(
+            "sgdisk",
+            &["-j", "1024", "-n", "1:20480:40959", text(&bench.disk)]
+        )
+        .status
+        .success()
+    );
+    odd(&bench, Change::Delete { number: 1 }).await;
+    // The first sector has a part for older systems too.
+    let bench = Bench::new(40);
+    assert!(
+        tool(
+            "sgdisk",
+            &["-n", "1:20480:40959", "-h", "1", text(&bench.disk)]
+        )
+        .status
+        .success()
+    );
+    odd(&bench, Change::Delete { number: 1 }).await;
+    // The disk is shorter than it was, and its last part goes to the end.
+    let bench = Bench::new(40);
+    assert!(
+        tool(
+            "sgdisk",
+            &["-n", "1:2048:4095", "-n", "2:20480:0", text(&bench.disk)]
+        )
+        .status
+        .success()
+    );
+    let shorter = 39 * MIB;
+    fs::File::options()
+        .write(true)
+        .open(&bench.disk)
+        .expect("opened")
+        .set_len(shorter)
+        .expect("cut");
+    bench
+        .computer
+        .put("sys/block/sda/size", (shorter / 512).to_string());
+    odd(&bench, Change::Delete { number: 1 }).await;
+}
+
+#[tokio::test]
+async fn a_feed_that_ends_too_early_is_another_disk_image() {
+    let image = system(45);
+    let bench = Bench::new(80);
+    let (_, work, sender) = bench
+        .start(Change::Image {
+            number: None,
+            length: None,
+            mark: Vec::new(),
+        })
+        .await;
+    feed(&sender, &image[..20 * MIB as usize]).await;
+    let new = work.new_feed();
+    sender.send(Fed::All(new, 18 * MIB)).await.expect("taken");
+    let over = ended(&work).await;
+    assert!(
+        matches!(
+            over,
+            Outcome::CutOff(CutOff {
+                why: Why::OtherImage,
+                ..
+            })
+        ),
+        "{over:?}"
+    );
+}
+
+#[tokio::test]
+async fn what_has_the_whole_disk_or_a_part_around_it_keeps_it_from_being_changed() {
+    let bench = Bench::new(60);
+    assert_eq!(bench.make(make(2, 10, Some(Format::Ext4))).await, DONE);
+    // The system still has a part that the table hasn't.
+    bench.computer.part("sda", "sda7", 20 * MIB, "8:7");
+    bench.computer.put(
+        "proc/self/mountinfo",
+        "1 1 8:7 / /old rw - ext4 /dev/sda7 rw\n",
+    );
+    let old = || Outcome::NotDone(Why::InUse(Use::Mounted("/old".to_owned())));
+    assert_eq!(bench.make(make(20, 10, None)).await, old());
+    assert_eq!(
+        bench
+            .make(Change::Resize {
+                number: 1,
+                length: 30 * MIB
+            })
+            .await,
+        old()
+    );
+    bench.computer.put("proc/self/mountinfo", "");
+    bench.computer.put("sys/block/sda/holders/md126", "");
+    assert_eq!(
+        bench.make(Change::Delete { number: 1 }).await,
+        Outcome::NotDone(Why::InUse(Use::Under("md126".to_owned())))
+    );
+
+    // One part inside another, as a disk image to install from can have.
+    let bench = Bench::new(60);
+    let slot = |start: u32, length: u32| {
+        let mut slot = [0; 16];
+        slot[4] = 0x83;
+        slot[8..12].copy_from_slice(&start.to_le_bytes());
+        slot[12..].copy_from_slice(&length.to_le_bytes());
+        slot
+    };
+    let table = [slot(2048, 81920), slot(20480, 20480), [0; 16], [0; 16]];
+    write(
+        &bench.disk,
+        446,
+        &[table.as_flattened(), &[0x55, 0xAA]].concat(),
+    );
+    bench.computer.part("sda", "sda1", MIB, "8:1");
+    bench.computer.put(
+        "proc/self/mountinfo",
+        "1 1 8:1 / /old rw - iso9660 /dev/sda1 ro\n",
+    );
+    let format = Change::Format {
+        number: Some(2),
+        format: Some(Format::Ext4),
+        name: String::new(),
+    };
+    assert_eq!(bench.make(format).await, old());
+}
+
+#[tokio::test]
+async fn a_format_that_the_tool_would_not_do_erases_nothing() {
+    let bench = Bench::new(60);
+    assert_eq!(bench.make(make(2, 1, None)).await, DONE);
+    assert_eq!(bench.make(make(4, 40, Some(Format::Ext4))).await, DONE);
+    let before = bench.image();
+    let format = |number: u64, format: Format, name: &str| Change::Format {
+        number: Some(number),
+        format: Some(format),
+        name: name.to_owned(),
+    };
+    let small = bench.make(format(1, Format::Ntfs, "")).await;
+    assert!(matches!(small, Outcome::NotDone(Why::Tool(_))), "{small:?}");
+    assert!(bench.image() == before);
+    // Names that FAT has no letters for are made to fit.
+    for (name, is) in [("v1.0", "V1_0"), ("a/b", "A_B"), ("Größe", "GR_SSE")] {
+        assert_eq!(bench.make(format(2, Format::Fat, name)).await, DONE);
+        let fat = Holds::Filesystem {
+            kind: "fat".to_owned(),
+            name: is.to_owned(),
+            used: None,
+        };
+        assert_eq!(bench.disk().await.part(2).expect("there").holds, fat);
+    }
+}
+
+#[tokio::test]
+async fn a_stop_ends_the_wait_for_a_journal_that_is_gone() {
+    let bench = Bench::new(40);
+    *bench.journal.left.lock().expect("unpoisoned") = Some(1);
+    let (name, work, _feed) = bench.start(make(2, 30, None)).await;
+    while !bench.journal.waited.load(Ordering::SeqCst) {
+        assert!(work.outcome.borrow().is_none(), "it ended first");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    work.stop();
+    assert!(matches!(ended(&work).await, Outcome::NotKnown(_)));
+    // Nothing was written, and the journal says so once it is back.
+    *bench.journal.left.lock().expect("unpoisoned") = None;
+    assert_eq!(
+        bench.changer.outcome(name).expect("read").expect("there").2,
+        Outcome::NotDone(Why::Stopped)
+    );
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+}
+
+#[tokio::test]
+async fn one_change_at_a_time_goes_on_with_a_disk() {
+    let mut bench = Bench::new(80);
+    let name = bench.cut_after(2, make(2, 10, None)).await;
+    // The journal that has it is away, and another change begins in another.
+    let first = bench.journal.clone();
+    let other = Arc::new(Cut {
+        journal: FolderJournal::at(bench.kept.path().join("other")).expect("a journal"),
+        left: Mutex::new(Some(1)),
+        waited: AtomicBool::new(false),
+    });
+    bench.changer.attach(Some(other.clone()));
+    let (_, work, _feed) = bench.start(make(30, 10, None)).await;
+    while !other.waited.load(Ordering::SeqCst) {
+        assert!(work.outcome.borrow().is_none(), "it ended first");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    bench.changer.attach(Some(first));
+    let over = bench.go_on(name, Way::Finish).await;
+    assert!(
+        matches!(over, Outcome::CutOff(CutOff { why: Why::Busy, .. })),
+        "{over:?}"
+    );
+    *other.left.lock().expect("unpoisoned") = None;
+    bench.changer.attach(Some(other));
+    assert!(matches!(
+        ended(&work).await,
+        Outcome::Done { .. } | Outcome::CutOff(_)
+    ));
+}
+
+#[tokio::test]
+async fn one_that_was_reversed_meanwhile_is_not_finished() {
+    let mut bench = Bench::new(80);
+    let name = bench.cut_after(2, make(2, 10, None)).await;
+    assert_eq!(
+        bench.go_on(name, Way::Reverse).await,
+        Outcome::NotDone(Why::Stopped)
+    );
+    let before = bench.image();
+    assert_eq!(
+        bench.go_on(name, Way::Finish).await,
+        Outcome::NotDone(Why::Stopped)
+    );
+    assert!(bench.image() == before);
+    bench.changer.forget(name).expect("told");
+    assert_eq!(
+        bench.changer.go_on(name, Way::Finish, false).map(drop),
+        Err(Why::NoPart)
+    );
+}
+
+#[tokio::test]
+async fn a_table_with_one_half_that_is_whole_is_changed_by_that() {
+    let bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 10, None)).await, DONE);
+    assert_eq!(bench.make(make(20, 10, None)).await, DONE);
+    let ids = |image: &[u8]| -> Vec<[u8; 16]> {
+        [72, 1024 + 16, 1024 + 144]
+            .map(|at| {
+                image[if at == 72 { 512 + 56 } else { at }..][..16]
+                    .try_into()
+                    .expect("sixteen")
+            })
+            .into()
+    };
+    let mut each = ids(&bench.image());
+    // The first sector that a part can have, the table takes those before.
+    assert_eq!(bench.image()[512 + 40..512 + 48], 34_u64.to_le_bytes());
+    write(&bench.disk, 512, &[0; 512]);
+    assert_eq!(bench.make(Change::Delete { number: 1 }).await, DONE);
+    verified(&bench.disk);
+    assert_eq!(parts(&bench.disk().await).1.len(), 1);
+    assert_eq!(ids(&bench.image())[2], each[2]);
+    // Each has an identifier of its own, of the kind that is random.
+    assert!(
+        each.iter().all(|id| id[7] >> 4 == 4 && id[8] >> 6 == 2),
+        "{each:?}"
+    );
+    let other = Bench::new(40);
+    assert_eq!(other.make(make(2, 10, None)).await, DONE);
+    each.push(ids(&other.image())[0]);
+    each.sort();
+    each.dedup();
+    assert_eq!(each.len(), 4);
+}
+
+#[tokio::test]
+async fn one_that_only_its_last_record_was_missing_of_is_done() {
+    let mut bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    let format = Change::Format {
+        number: Some(1),
+        format: Some(Format::Ext4),
+        name: String::new(),
+    };
+    let name = bench.cut_after(3, format).await;
+    let formatted = bench.image();
+    // What was in the place of the note is the tool's, and not what was left of the note.
+    assert!(
+        formatted[2 * MIB as usize..][..1024]
+            .iter()
+            .all(|&byte| byte == 0)
+    );
+    assert_eq!(bench.go_on(name, Way::Finish).await, DONE);
+    assert!(bench.image() == formatted);
+}
+
+#[tokio::test]
+async fn what_is_used_by_now_is_not_gone_on_with() {
+    let mut bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 10, None)).await, DONE);
+    let before = bench.image();
+    let whole = Change::Format {
+        number: None,
+        format: None,
+        name: String::new(),
+    };
+    let name = bench.cut_after(2, whole).await;
+    // Nothing of the last step came to the disk, and its part is mounted.
+    write(&bench.disk, 0, &before);
+    bench.computer.part("sda", "sda1", 2 * MIB, "8:1");
+    fs::copy(&bench.disk, bench.computer.path().join("dev/sda1")).expect("copied");
+    bench.computer.put("sys/block/sda/dev", "8:0\n");
+    let why = |outcome: Outcome| match outcome {
+        Outcome::CutOff(cut) => cut.why,
+        other => panic!("{other:?}"),
+    };
+    bench.computer.put(
+        "proc/self/mountinfo",
+        "1 1 8:1 / /mnt rw - ext4 /dev/sda1 rw\n",
+    );
+    assert_eq!(
+        why(bench.go_on(name, Way::Finish).await),
+        Why::InUse(Use::Mounted("/mnt".to_owned()))
+    );
+    // Nor is one that a program has open, where all of it is changed.
+    bench.computer.put("proc/self/mountinfo", "");
+    bench.computer.put("proc/77/comm", "dd\n");
+    fs::create_dir_all(bench.computer.path().join("proc/77/fd")).expect("made");
+    let open = bench.computer.path().join("proc/77/fd/3");
+    std::os::unix::fs::symlink("/dev/sda", &open).expect("linked");
+    assert_eq!(
+        why(bench.go_on(name, Way::Finish).await),
+        Why::InUse(Use::Open("dd".to_owned()))
+    );
+    fs::remove_file(&open).expect("closed");
+    assert_eq!(bench.go_on(name, Way::Finish).await, DONE);
+    // With one part, it can go on.
+    let name = bench.cut_after(2, make(2, 10, None)).await;
+    std::os::unix::fs::symlink("/dev/sda", &open).expect("linked");
+    assert_eq!(bench.go_on(name, Way::Finish).await, DONE);
+}
+
+#[tokio::test]
+async fn a_disk_image_that_lost_its_journal_can_be_stopped() {
+    let image = system(45);
+    let bench = Bench::new(80);
+    // That it erases, its first MiB, and what the first stretch may write and wrote. Then there is no more journal.
+    *bench.journal.left.lock().expect("unpoisoned") = Some(4);
+    let (_, work, sender) = bench
+        .start(Change::Image {
+            number: None,
+            length: None,
+            mark: Vec::new(),
+        })
+        .await;
+    // More than fits in what is on its way, so it is given for as long as the server waits.
+    tokio::select! {
+        () = async {
+            feed(&sender, &image).await;
+            std::future::pending().await
+        } => {}
+        () = async {
+            while !bench.journal.waited.load(Ordering::SeqCst) {
+                assert!(work.outcome.borrow().is_none(), "it ended first");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
+    bench.changer.attach(None);
+    work.stop();
+    let Outcome::CutOff(cut) = ended(&work).await else {
+        panic!("it was erased")
+    };
+    // As far as this program knows.
+    assert_eq!(
+        (cut.reversible, cut.written, cut.most),
+        (false, 16 * MIB, 32 * MIB)
+    );
+}
+
+#[tokio::test]
+async fn a_part_that_has_another_number_by_now_is_known_by_where_it_is() {
+    let format = Change::Format {
+        number: Some(1),
+        format: Some(Format::Ext4),
+        name: String::new(),
+    };
+    // One that was erased, and one that was prepared first. Each was cut off just before it was told that it is done.
+    for (records, change) in [(3, format), (2, Change::Mend { number: 1 })] {
+        let mut bench = Bench::new(40);
+        assert_eq!(bench.make(make(2, 30, Some(Format::Ext4))).await, DONE);
+        let name = bench.cut_after(records, change).await;
+        let again = ["-d", "1", "-n", "2:4096:65535", text(&bench.disk)];
+        assert!(tool("sgdisk", &again).status.success());
+        bench.computer.part("sda", "sda2", 2 * MIB, "8:2");
+        bench.computer.put("sys/block/sda/sda2/partition", "2\n");
+        bench.computer.put(
+            "proc/self/mountinfo",
+            "1 1 8:2 / /mnt rw - ext4 /dev/sda2 rw\n",
+        );
+        let before = bench.image();
+        let Outcome::CutOff(cut) = bench.go_on(name, Way::Finish).await else {
+            panic!("it was written to while it is in use")
+        };
+        assert_eq!(cut.why, Why::InUse(Use::Mounted("/mnt".to_owned())));
+        assert!(bench.image() == before);
+    }
+}
+
+/// A computer that keeps what was claimed of it, and on which another program can have everything.
+struct Claims {
+    linux: Linux,
+    claimed: Mutex<Vec<Option<u64>>>,
+    is_taken: AtomicBool,
+    /// Something goes wrong that no one thought of.
+    panics: AtomicBool,
+}
+
+impl crate::server::Computer for Claims {
+    fn disks(&self) -> Result<Vec<crate::server::Known>, String> {
+        self.linux.disks()
+    }
+    fn is_held(&self, name: &str) -> bool {
+        self.linux.is_held(name)
+    }
+    fn open(&self, name: &str) -> io::Result<Box<dyn crate::bytes::Bytes>> {
+        self.linux.open(name)
+    }
+    fn to_change(&self, name: &str) -> io::Result<Arc<dyn crate::engine::Device>> {
+        self.linux.to_change(name)
+    }
+    fn claim(&self, _: &str, part: Option<u64>) -> io::Result<Box<dyn Send>> {
+        assert!(
+            !self.panics.load(Ordering::SeqCst),
+            "no one thought of this"
+        );
+        if self.is_taken.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
+        self.claimed.lock().expect("unpoisoned").push(part);
+        Ok(Box::new(()))
+    }
+    fn take_up(&self, name: &str) -> bool {
+        self.linux.take_up(name)
+    }
+}
+
+#[tokio::test]
+async fn what_a_change_touches_is_claimed_and_no_more() {
+    let mut bench = Bench::new(80);
+    let claims = Arc::new(Claims {
+        linux: Linux::at(bench.computer.path()),
+        claimed: Mutex::default(),
+        is_taken: AtomicBool::new(false),
+        panics: AtomicBool::new(false),
+    });
+    let kept = bench.kept.path().to_owned();
+    let watched = |bench: &mut Bench| {
+        bench.changer = Arc::new(Changer::new(
+            claims.clone(),
+            Arc::new(|_, _| None),
+            256 * MIB,
+            kept.clone(),
+        ));
+        bench.changer.attach(Some(bench.journal.clone()));
+    };
+    let claimed = || std::mem::take(&mut *claims.claimed.lock().expect("unpoisoned"));
+    watched(&mut bench);
+    let format = |number| Change::Format {
+        number,
+        format: number.map(|_| Format::Ext4),
+        name: String::new(),
+    };
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    claimed();
+    assert_eq!(bench.make(format(Some(1))).await, DONE);
+    assert_eq!(claimed(), [Some(2 * MIB)]);
+    claims.is_taken.store(true, Ordering::SeqCst);
+    assert_eq!(
+        bench.make(format(Some(1))).await,
+        Outcome::NotDone(Why::InUse(Use::Held))
+    );
+    claims.is_taken.store(false, Ordering::SeqCst);
+    // A change ends even then, and the disk is free for another.
+    claims.panics.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        bench.make(format(Some(1))).await,
+        Outcome::NotKnown(_)
+    ));
+    claims.panics.store(false, Ordering::SeqCst);
+
+    // So is it where one that was cut off is gone on with. A disk image over the whole disk begins where the disk does.
+    let whole = Change::Image {
+        number: None,
+        length: None,
+        mark: Vec::new(),
+    };
+    let (name, work, sender) = bench.start(whole).await;
+    feed(&sender, &system(45)[..36 * MIB as usize]).await;
+    work.stop();
+    assert!(matches!(ended(&work).await, Outcome::CutOff(_)));
+    claimed();
+    let work = bench
+        .changer
+        .go_on(name, Way::Finish, false)
+        .expect("gone on with");
+    work.stop();
+    let _ = ended(&work).await;
+    assert_eq!(claimed(), [None]);
+}
+
+#[tokio::test]
+async fn a_new_part_is_empty_to_its_very_end() {
+    let bench = Bench::new(40);
+    write(&bench.disk, 9 * MIB, &vec![7; 24 * MIB as usize]);
+    assert_eq!(bench.make(make(10, 20, None)).await, DONE);
+    let image = bench.image();
+    let is = |from: u64, byte: u8| {
+        image[(from * MIB) as usize..][..MIB as usize]
+            .iter()
+            .all(|&is| is == byte)
+    };
+    assert!(is(9, 7) && is(10, 0) && is(29, 0) && is(30, 7));
+}
+
+#[tokio::test]
+async fn a_disk_image_with_something_missing_in_it_is_not_written() {
+    let image = system(45);
+    let bench = Bench::new(80);
+    let before = bench.image();
+    let whole = Change::Image {
+        number: None,
+        length: None,
+        mark: Vec::new(),
+    };
+    let (_, work, sender) = bench.start(whole).await;
+    feed(&sender, &image[..300_000]).await;
+    feed_from(&sender, 300_001, &image[300_001..]).await;
+    assert_eq!(ended(&work).await, Outcome::NotDone(Why::OtherImage));
+    assert!(bench.image() == before);
+}
+
+#[tokio::test]
+async fn a_disk_image_can_fill_the_disk() {
+    let mut image = system(45);
+    image.resize(48 * MIB as usize, 3);
+    let bench = Bench::new(48);
+    let whole = Change::Image {
+        number: None,
+        length: None,
+        mark: Vec::new(),
+    };
+    let (_, work, sender) = bench.start(whole).await;
+    feed(&sender, &image).await;
+    sender
+        .send(Fed::All(0, image.len() as u64))
+        .await
+        .expect("taken");
+    assert_eq!(ended(&work).await, DONE);
+    assert!(bench.image() == image);
+}
+
+#[tokio::test]
+async fn what_is_mended_right_after_the_first_mebibyte_is_mended() {
+    let bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    let with = [
+        "-q",
+        "-t",
+        "ext4",
+        "-b",
+        "4096",
+        "-O",
+        "^metadata_csum,^uninit_bg",
+    ];
+    fill(&bench.disk, 2 * MIB, 30, "mke2fs", &with);
+    // A file there that has a kind but no name, and wasn't deleted.
+    write(&bench.disk, 3 * MIB, &0x81A4_u16.to_le_bytes());
+    let before = bench.image();
+    assert_eq!(bench.make(Change::Mend { number: 1 }).await, DONE);
+    let after = bench.image();
+    let there = 3 * MIB as usize..3 * MIB as usize + 4096;
+    assert!(before[there.clone()] != after[there]);
+}
+
+/// A journal in which the first look at what there is takes a while, and sees what came meanwhile.
+struct Slow {
+    journal: FolderJournal,
+    looks: AtomicUsize,
+}
+
+impl Slow {
+    fn wait_for(&self, is: impl Fn() -> bool) {
+        if self.looks.fetch_add(1, Ordering::SeqCst) == 0 {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while !is() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+impl Journal for Slow {
+    fn changes(&self) -> io::Result<Vec<Name>> {
+        self.journal.changes()
+    }
+    fn records(&self, change: Name) -> io::Result<Vec<Vec<u8>>> {
+        self.wait_for(|| {
+            self.journal
+                .records(change)
+                .is_ok_and(|records| !records.is_empty())
+        });
+        self.journal.records(change)
+    }
+    fn add(&self, change: Name, record: &[u8]) -> io::Result<()> {
+        self.journal.add(change, record)
+    }
+    fn erase(&self, change: Name) -> io::Result<()> {
+        self.journal.erase(change)
+    }
+}
+
+#[tokio::test]
+async fn one_that_begins_as_it_is_looked_for_is_not_taken_for_left() {
+    let bench = Bench::new(40);
+    let journal = Arc::new(Slow {
+        journal: FolderJournal::at(bench.kept.path().join("slow")).expect("a journal"),
+        looks: AtomicUsize::new(0),
+    });
+    bench.changer.attach(Some(journal.clone()));
+    let name = Name::new();
+    let target = bench.disk().await.target();
+    let changer = bench.changer.clone();
+    let looking = std::thread::spawn(move || changer.known(name));
+    while journal.looks.load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let work = bench.changer.begin(name, target, make(2, 10, None));
+    assert!(matches!(looking.join().expect("looked"), ByName::None));
+    assert_eq!(ended(&work).await, DONE);
+    let said = bench.changer.outcome(name).expect("read").expect("there").2;
+    assert_eq!(said, DONE);
+}
+
+#[tokio::test]
+async fn a_format_that_lost_its_journal_says_that_all_can_be_written_over() {
+    let bench = Bench::new(80);
+    assert_eq!(bench.make(make(2, 60, None)).await, DONE);
+    *bench.journal.left.lock().expect("unpoisoned") = Some(2);
+    let format = Change::Format {
+        number: Some(1),
+        format: Some(Format::Ext4),
+        name: String::new(),
+    };
+    let (_, work, _feed) = bench.start(format).await;
+    while !bench.journal.waited.load(Ordering::SeqCst) {
+        assert!(work.outcome.borrow().is_none(), "it ended first");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    bench.changer.attach(None);
+    work.stop();
+    let Outcome::CutOff(cut) = ended(&work).await else {
+        panic!("it was erased")
+    };
+    assert_eq!(
+        (cut.reversible, cut.written, cut.most),
+        (false, 0, 60 * MIB)
+    );
+}
