@@ -105,7 +105,6 @@ pub(super) fn known(name: &str, held: &Held) -> Known {
 
 /// A server of these disks, how often one was opened, and what lets one answer that doesn't.
 pub(super) fn serving(disks: Vec<(Known, Option<Held>)>) -> (Server, Arc<AtomicUsize>, Sender<()>) {
-    super::end_in_time();
     let (let_answer, answer) = channel();
     let opened = Arc::new(AtomicUsize::new(0));
     let made = Made {

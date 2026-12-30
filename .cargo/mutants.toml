@@ -21,4 +21,14 @@ exclude_re = [
     "replace < with <= in Changer::resized",
     "replace > with >= in Changer::resized",
     "replace / with % in Changer::resized",
+    # The bits that are set there were cleared just before.
+    "replace \\| with \\^ in random",
 ]
+
+# The tests run under nextest (.config/nextest.toml): the first test to fail decides a mutant, in that test's own time, and one that
+# hangs is stopped and counted a failure. This timeout is only for what nextest can't stop, so it is long.
+test_tool = "nextest"
+minimum_test_timeout = 300
+
+# Each mutant's tests are built without debug information, which links less.
+profile = "mutants"

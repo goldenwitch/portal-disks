@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: BUSL-1.1
+# How the mutants' tests run (.cargo/mutants.toml), as in Portal Rescue. Each test runs in a process of its own, and the first that
+# fails ends the run. One still running after 30 seconds has hung, and is stopped and counted a failure: the slowest takes a few.
+[profile.default]
+slow-timeout = { period = "10s", terminate-after = 3 }
+fail-fast = true

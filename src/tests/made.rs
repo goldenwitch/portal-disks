@@ -62,7 +62,6 @@ impl Computer {
     }
 
     pub(super) fn new() -> Self {
-        super::end_in_time();
         let made = Self(tempfile::tempdir().expect("a folder"));
         for folder in ["sys/block", "proc/self", "dev"] {
             fs::create_dir_all(made.0.path().join(folder)).expect("made");

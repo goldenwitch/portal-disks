@@ -157,7 +157,7 @@ jobs:
     # A change to no code of the library's has none.
     if: needs.mutants-plan.outputs.shards != '[]'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -179,12 +179,12 @@ jobs:
       - name: Install cargo-mutants
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-mutants@27.1.0
+          tool: cargo-mutants@27.1.0,cargo-nextest
 
       - name: Install the disk tools
         run: sudo apt-get update && sudo apt-get install --yes dosfstools e2fsprogs fdisk fuse3 gdisk ntfs-3g util-linux
 
-      # A mutant that makes the tests hang fails this too, since a hang doesn't say what is wrong.
+      # A test that hangs is stopped and counted a failure (.config/nextest.toml).
       - name: Mutate and test
         env:
           BASE: ${{ github.base_ref }}

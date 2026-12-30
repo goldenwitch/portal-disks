@@ -25,7 +25,6 @@ struct Disk {
 impl Disk {
     /// A disk of `mib`, whose bytes are all something.
     fn new(mib: u64) -> Self {
-        super::end_in_time();
         let folder = tempfile::tempdir().expect("a folder");
         let path = folder.path().join("disk");
         std::fs::write(&path, vec![0xA5; (mib * MIB) as usize]).expect("made");

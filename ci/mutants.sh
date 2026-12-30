@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 
 # About how many a shard has, and the most shards.
 each=40
-most=20
+most=12
 
 changes=()
 if [[ -n ${BASE-} ]]; then
@@ -38,15 +38,13 @@ run)
     # in a copy, as cargo-mutants makes them otherwise, the first mutant would build every dependency again. A
     # runner's checkout is thrown away, and one of a person's isn't, so elsewhere than in CI it is in a copy.
     export CARGO_INCREMENTAL=1
-    # A mutant can have a test wait for good. The tests then end themselves, well before the timeout.
-    export TESTS_END_AFTER=40
     place=()
     if [[ -n ${CI-} ]]; then
-        cargo test --workspace --all-targets --no-run --profile mutants
+        cargo nextest run --workspace --no-run --cargo-profile mutants
         place=(--in-place)
     fi
     # The Rust job runs the tests on the code as it is.
-    cargo mutants --shard "$2" --baseline=skip --profile mutants --timeout 60 "${place[@]}" "${changes[@]}"
+    cargo mutants --shard "$2" --baseline=skip "${place[@]}" "${changes[@]}"
     ;;
 *)
     echo "usage: ci/mutants.sh plan | run <n>/<of>" >&2
