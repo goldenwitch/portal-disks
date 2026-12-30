@@ -46,8 +46,7 @@ The tests change stand-ins for disks, which are files or in memory, and leave yo
 the tests keep records in the clone. Clone to a folder that is kept on a disk, since the tests fail in a folder that is
 in memory or in a container's own layer.
 
-To use the library in an application of your own, start from [See the disks](docs/see-the-disks.md#set-up). To try
-changes on a file in place of a disk, use [`Server::with_loops`](docs/change-the-disks.md#write-a-disk-image).
+To use the library in an application of your own, start from [See the disks](docs/see-the-disks.md#set-up).
 
 ## Design
 
