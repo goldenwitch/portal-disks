@@ -904,3 +904,29 @@ async fn a_name_that_is_another_changes_is_refused_and_says_nothing_of_that() {
     let mut again = joined.client.follow(name).await.expect("asked");
     assert_eq!(again.outcome().await, Ok(DONE));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_that_there_is_not_is_not_the_whole_disk() {
+    let pair = Pair::new(40);
+    let joined = pair.join().await;
+    assert_eq!(joined.make(make(2, 20, Some(Format::Ext4))).await, DONE);
+    let before = pair.image();
+    for number in [0, 2, u64::MAX] {
+        let number = Some(number);
+        for change in [
+            Change::Format {
+                number,
+                format: None,
+                name: String::new(),
+            },
+            Change::Image {
+                number,
+                length: None,
+                mark: Vec::new(),
+            },
+        ] {
+            assert_eq!(joined.make(change).await, Outcome::NotDone(Why::NoPart));
+        }
+    }
+    assert!(pair.image() == before);
+}

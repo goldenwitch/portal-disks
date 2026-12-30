@@ -134,6 +134,8 @@ What has a disk or a part in use is one of these, up to 16 for each:
 | `Open` | This program has it open. |
 | `Held` | Something that the server can't name, such as a filesystem that is mounted for another container alone. |
 
+What the server's own program has open isn't told, as the library can't tell it from what it opened itself.
+
 `protected` says why the server's application lets no one change a disk or a part.
 
 `holds.is_asleep()` is true of a part that a system is asleep on. No change is made to the rest of that disk until the

@@ -438,6 +438,10 @@ fn a_change_goes_over_as_it_is_and_nothing_else_is_one() {
         format(None, "x"),
         image(Some(5), 0),
         image(None, 6),
+        // There is no part 0, and it isn't the whole disk.
+        format(Some(0), "x"),
+        image(Some(0), 0),
+        image(Some(u64::MAX), u64::MAX),
     ];
     for format in [
         None,

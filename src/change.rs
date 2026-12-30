@@ -507,6 +507,14 @@ impl Fields<'_> {
     pub(crate) fn number(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.bytes()?.try_into().ok()?))
     }
+
+    fn number_or_none(&mut self) -> Option<Option<u64>> {
+        let bytes = self.bytes()?;
+        if bytes.is_empty() {
+            return Some(None);
+        }
+        Some(Some(u64::from_le_bytes(bytes.try_into().ok()?)))
+    }
 }
 
 pub(crate) fn field(into: &mut Vec<u8>, bytes: &[u8]) {
@@ -516,6 +524,14 @@ pub(crate) fn field(into: &mut Vec<u8>, bytes: &[u8]) {
 
 pub(crate) fn number(into: &mut Vec<u8>, number: u64) {
     field(into, &number.to_le_bytes());
+}
+
+/// No number is taken for none. A change to part 0, which there isn't, would otherwise be one to the whole disk.
+fn number_or_none(into: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        Some(value) => number(into, value),
+        None => field(into, &[]),
+    }
 }
 
 impl Format {
@@ -563,8 +579,6 @@ impl Change {
 
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut to = Vec::new();
-        // The whole disk is no part's number.
-        let of = |part: &Option<u64>| part.unwrap_or_default();
         match self {
             Self::Make {
                 start,
@@ -595,9 +609,9 @@ impl Change {
                 format,
                 name,
             } => {
-                [4, of(part), Format::code(*format)]
-                    .into_iter()
-                    .for_each(|value| number(&mut to, value));
+                number(&mut to, 4);
+                number_or_none(&mut to, *part);
+                number(&mut to, Format::code(*format));
                 field(&mut to, name.as_bytes());
             }
             Self::Image {
@@ -605,9 +619,9 @@ impl Change {
                 length,
                 mark,
             } => {
-                [5, of(part), length.map_or(0, |length| length + 1)]
-                    .into_iter()
-                    .for_each(|value| number(&mut to, value));
+                number(&mut to, 5);
+                number_or_none(&mut to, *part);
+                number_or_none(&mut to, *length);
                 field(&mut to, mark);
             }
             Self::Mend { number: part } => {
@@ -626,7 +640,6 @@ impl Change {
 
     pub(crate) fn from_bytes(from: &[u8]) -> Option<Self> {
         let mut from = Fields(from);
-        let of = |part: u64| Some(part).filter(|&part| part > 0);
         let change = match from.number()? {
             1 => Self::Make {
                 start: from.number()?,
@@ -642,13 +655,13 @@ impl Change {
                 length: from.number()?,
             },
             4 => Self::Format {
-                number: of(from.number()?),
+                number: from.number_or_none()?,
                 format: Format::of(from.number()?)?,
                 name: from.text()?,
             },
             5 => Self::Image {
-                number: of(from.number()?),
-                length: from.number()?.checked_sub(1),
+                number: from.number_or_none()?,
+                length: from.number_or_none()?,
                 mark: from.bytes()?,
             },
             6 => Self::Discard {
