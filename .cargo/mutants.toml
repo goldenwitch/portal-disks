@@ -32,6 +32,8 @@ exclude_re = [
     "match guard said.contains",
     # How far a resize is while it goes on is over before a test can ask, and what it comes to in the end is tested.
     "delete ! in Changer::resized",
+    # What stands in for FUSE where there is no Linux isn't built on Linux, where the mutants are tested.
+    "view.rs.* replace show ->",
     # The bits that are set there were cleared just before.
     "replace \\| with \\^ in random",
 ]
