@@ -56,6 +56,13 @@ pub struct Target {
     pub(crate) etag: Etag,
 }
 
+impl Target {
+    /// Whether they are the same disk, however it was changed in between.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        (&self.model, &self.serial, self.length) == (&other.model, &other.serial, other.length)
+    }
+}
+
 impl Disk {
     /// Whether this is the disk that `target` was, however it was changed since. Another of the same model, serial and size can't be told from
     /// it.

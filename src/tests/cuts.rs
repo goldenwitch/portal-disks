@@ -637,3 +637,45 @@ fn a_last_step_that_leaves_the_table_as_it_was_is_complete_once_all_else_is_ther
     new[BLOCKS[1].0 as usize] ^= 1;
     assert!(!on(new));
 }
+
+#[test]
+fn a_change_is_shown_by_the_half_of_the_table_that_a_system_goes_by() {
+    let mut chance = Chance(7);
+    let length = TABLE_ALONE.length;
+    let (old, other) = (disk(&mut chance, length), disk(&mut chance, length));
+    // What the first half has now, whether it was whole before, whether the second has the new, and whether the change is shown.
+    for (first, was_whole, second_is_new, is_shown) in [
+        ("old", true, false, false),
+        ("old", true, true, false),
+        ("old", false, false, false),
+        ("old", false, true, true),
+        ("torn", true, false, false),
+        ("torn", true, true, true),
+        ("new", true, false, true),
+        ("new", false, false, true),
+    ] {
+        let step = step(&old, &other, false, was_whole);
+        let [one, two] = step.halves.as_ref().expect("a table");
+        let mut kept = old.clone();
+        let mut put =
+            |at: u64, bytes: &[u8]| kept[at as usize..][..bytes.len()].copy_from_slice(bytes);
+        match first {
+            "torn" => put(one.at, &one.new[..SECTOR]),
+            "new" => put(one.at, &one.new),
+            _ => {}
+        }
+        if second_is_new {
+            put(two.at, &two.new);
+        }
+        let world = World {
+            lies: None,
+            kept,
+            since: Vec::new(),
+            records: Vec::new(),
+            left: 0,
+            chance: Chance(1),
+        };
+        let shown = step.is_shown(&Cut(Arc::new(Mutex::new(world))));
+        assert_eq!(shown, is_shown, "{first} {was_whole} {second_is_new}");
+    }
+}

@@ -619,8 +619,8 @@ impl Changer {
                             }
                     );
                     return Outcome::CutOff(CutOff {
+                        reversible: !erases && why != Why::NotReversible,
                         why,
-                        reversible: !erases,
                         written,
                         most: match work.most.load(Ordering::Relaxed) {
                             0 => written + STRETCH,
@@ -741,16 +741,7 @@ impl Changer {
         if !whole && start.is_none() {
             return Ok(Box::new(()));
         }
-        // A range that no one waits for any more lets go of its part in a moment.
-        let claimed = loop {
-            let claimed = self.computer.claim(&found.name, start);
-            let is_held =
-                matches!(&claimed, Err(error) if error.kind() == io::ErrorKind::ResourceBusy);
-            if !is_held || !self.ranges().iter().any(|range| range.is_stopped()) {
-                break claimed;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let claimed = self.computer.claim(&found.name, start);
         claimed.map_err(|error| match error.kind() {
             io::ErrorKind::ResourceBusy => Why::InUse(crate::Use::Held),
             _ => disk_failed(&error),
@@ -778,6 +769,7 @@ impl Changer {
         if self.closing.load(Ordering::Relaxed) {
             return Outcome::NotDone(Why::Stopped);
         }
+        self.wait_for_ranges(work);
         let Work { target, change, .. } = work;
         let went = self.find(target).and_then(|found| {
             if found.listed.etag != target.etag {
@@ -1240,6 +1232,7 @@ impl Changer {
     }
 
     fn resume(&self, name: Name, work: &Work, state: State, way: Way) -> Result<Outcome, Why> {
+        self.wait_for_ranges(work);
         let found = self.find(&work.target)?;
         self.is_protected(&found.listed, &work.change)?;
         let whole = matches!(
@@ -1343,6 +1336,14 @@ impl Changer {
         self.ranges.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Waits until each range on the same disk that no one waits for any more has let go of its part, which takes a moment.
+    fn wait_for_ranges(&self, work: &Work) {
+        let is_left = |range: &Arc<Work>| range.is_stopped() && range.target.is_same(&work.target);
+        while !work.is_stopped() && self.ranges().iter().any(is_left) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Has `work` known as a range that is worked out, until what this gives is dropped.
     pub(crate) fn ranging<'a>(&'a self, work: &'a Arc<Work>) -> impl Drop + use<'a> {
         struct Ranged<'a>(&'a Changer, &'a Arc<Work>);
@@ -1357,6 +1358,9 @@ impl Changer {
 
     /// How small and how large the part can be that `work` would resize. It goes on until that is stopped.
     pub(crate) fn range(&self, work: &Arc<Work>) -> Result<(u64, u64), Why> {
+        // It is known as a range until it has let go of the part.
+        let _ranged = self.ranging(work);
+        self.wait_for_ranges(work);
         let (target, number) = (&work.target, number_of(&work.change).ok_or(Why::NoPart)?);
         let found = self.find(target)?;
         if found.listed.etag != target.etag {
@@ -1368,9 +1372,7 @@ impl Changer {
             length: part.length,
         };
         // No name is this one's.
-        let claimed = self.check(Name::new(), &found, &same, work)?;
-        // The part is let go of before this is no longer known as a range.
-        let _held = (claimed, self.ranging(work));
+        let _claimed = self.check(Name::new(), &found, &same, work)?;
         let kind = format_of(part).ok_or(Why::NotResizable)?;
         let view = self.view(&found, (part.start, part.length), InUse::all())?;
         kind.check(&view.file(), &work.stop)

@@ -335,6 +335,7 @@ fn a_disk_is_known_again_by_its_model_serial_and_size() {
         let mut disk = divided(Table::Mbr);
         disk.etag = Etag([1; 32]);
         to(&mut disk);
+        assert_eq!(disk.target().is_same(&target), disk.is(&target));
         disk.is(&target)
     };
     assert_eq!(

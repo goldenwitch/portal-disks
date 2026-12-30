@@ -1030,8 +1030,28 @@ async fn a_disk_of_the_systems_own_is_changed_and_mounted() {
         assert_eq!(make(format).await, DONE);
         mounted(1, &|at| assert!(!at.join("a").exists()));
         unmount();
+        // A range that no one waits for any more has the part for a moment, and a change waits for that.
+        let resize = Change::Resize {
+            number: 1,
+            length: 0,
+        };
+        let range = Arc::new(Work::new(disk().await.target(), resize));
+        range.stop();
+        let mut held = fs::File::options();
+        std::os::unix::fs::OpenOptionsExt::custom_flags(held.read(true), 0o200);
+        let held = held.open(format!("{device}p1")).expect("claimed");
+        let own = changer.clone();
+        let (told, began) = std::sync::mpsc::channel();
+        let letting_go = std::thread::spawn(move || {
+            let _ranging = own.ranging(&range);
+            told.send(()).expect("heard");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(held);
+        });
+        began.recv().expect("begun");
         // The kernel remembers a disk apart from its parts, for as long as one of them is mounted.
         assert_eq!(make(Change::Delete { number: 1 }).await, DONE);
+        letting_go.join().expect("let go");
         assert_eq!(make(Change::Delete { number: 2 }).await, DONE);
         assert_eq!(make(part(1, 20)).await, DONE);
         let other = kept.path().join("other");
@@ -1782,7 +1802,8 @@ impl crate::server::Computer for Claims {
         self.linux.disks()
     }
     fn is_held(&self, name: &str) -> bool {
-        self.linux.is_held(name)
+        // As the system says of what someone has for himself.
+        self.is_taken.load(Ordering::SeqCst) || self.linux.is_held(name)
     }
     fn open(&self, name: &str) -> io::Result<Box<dyn crate::bytes::Bytes>> {
         self.linux.open(name)
@@ -2426,6 +2447,8 @@ async fn a_range_that_no_one_waits_for_is_waited_out() {
     ));
     bench.changer.attach(Some(bench.journal.clone()));
     assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    // The system has the part too, and a listing shows that it is held.
+    bench.computer.part("sda", "sda1", 2 * MIB, "8:1");
     let target = bench.disk().await.target();
     let range = Arc::new(Work::new(
         target,
@@ -2443,16 +2466,17 @@ async fn a_range_that_no_one_waits_for_is_waited_out() {
         Outcome::NotDone(Why::InUse(Use::Held))
     );
     range.stop();
+    // One that waits for it can be stopped.
+    let (_, work, _feed) = bench.start(erase()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(work.outcome.borrow().is_none());
+    work.stop();
+    assert!(matches!(ended(&work).await, Outcome::NotDone(_)));
+    // And it goes on once the part is let go of.
     let (_, work, _feed) = bench.start(erase()).await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(work.outcome.borrow().is_none());
     claims.is_taken.store(false, Ordering::SeqCst);
-    assert_eq!(ended(&work).await, DONE);
-    // Once it is over, what has the part is something else.
-    claims.is_taken.store(true, Ordering::SeqCst);
     drop(ranging);
-    assert_eq!(
-        bench.make(erase()).await,
-        Outcome::NotDone(Why::InUse(Use::Held))
-    );
+    assert_eq!(ended(&work).await, DONE);
 }
