@@ -198,11 +198,7 @@ impl Disk {
         if let Some(why) = &part.protected {
             return Err(Why::Protected(why.clone()));
         }
-        let reaches = match change {
-            Change::Resize { length, .. } => part.length.max(*length),
-            _ => part.length,
-        };
-        self.is_free(part.start, reaches)?;
+        self.is_free(part.start, part.length)?;
         if sleeper.is_some_and(|sleeper| sleeper != number) {
             return Err(Why::Asleep);
         }

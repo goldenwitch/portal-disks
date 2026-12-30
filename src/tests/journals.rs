@@ -17,6 +17,7 @@ fn records_are_kept_in_order_until_their_change_is_erased() {
     let (folder, journal) = journal();
     let (one, other) = (Name::new(), Name::new());
     assert_ne!(one, other);
+    assert_eq!(format!("{one:?}"), format!("Name({one})"));
     assert_eq!(Name::from_bytes(one.to_bytes()), one);
     assert_eq!(journal.changes().expect("read"), []);
     for record in [&b"a"[..], b"", b"bc"] {

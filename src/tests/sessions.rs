@@ -281,6 +281,7 @@ async fn a_change_is_stopped_and_a_restart_waits_for_it() {
     let mut changing = start().await;
     assert_eq!(pair.server.under_way().len(), 1);
     pair.server.close().await;
+    assert_eq!(pair.server.under_way().len(), 0);
     assert_eq!(changing.outcome().await, Ok(Outcome::NotDone(Why::Stopped)));
     assert_eq!(
         joined.make(make(1, 1, None)).await,
@@ -363,4 +364,60 @@ async fn one_that_is_no_longer_followed_makes_room_for_another() {
     }
     let lost = joined.client.make(Name::new(), &target, &change).await;
     assert_eq!(lost.map(|_| ()), Err(NotAnswered::Lost));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_servers_application_says_what_is_protected_and_how_much_is_held_back() {
+    let mut pair = Pair::new(60);
+    let linux = || Server::of(Linux::at(pair.computer.path()));
+    let protecting = linux().protecting(|disk, part| match part {
+        Some(part) => (part.number == 2).then(|| "it is ours".to_owned()),
+        None => (disk.serial == "S2").then(|| "all of it is ours".to_owned()),
+    });
+    let little = linux().holding(8192);
+    let joined = pair.join().await;
+    assert_eq!(joined.make(make(1, 20, Some(Format::Ext4))).await, DONE);
+    assert_eq!(joined.make(make(30, 10, None)).await, DONE);
+
+    pair.server = protecting;
+    let joined = pair.join().await;
+    let disk = joined.disk().await;
+    assert_eq!(
+        (&disk.protected, &disk.part(1).expect("there").protected),
+        (&None, &None)
+    );
+    assert_eq!(
+        disk.part(2).expect("there").protected,
+        Some("it is ours".to_owned())
+    );
+    let ours = Outcome::NotDone(Why::Protected("it is ours".to_owned()));
+    assert_eq!(joined.make(Change::Delete { number: 2 }).await, ours);
+    pair.computer.put("sys/block/sda/serial", "S2");
+    assert_eq!(
+        joined.disk().await.protected,
+        Some("all of it is ours".to_owned())
+    );
+    pair.computer.put("sys/block/sda/serial", "S1");
+
+    pair.server = little;
+    let joined = pair.join().await;
+    let resize = Change::Resize {
+        number: 1,
+        length: 15 * MIB,
+    };
+    assert_eq!(
+        joined.make(resize.clone()).await,
+        Outcome::NotDone(Why::TooMuch)
+    );
+    pair.server.detach();
+    let target = joined.disk().await.target();
+    let mut changing = joined
+        .client
+        .make(Name::new(), &target, &resize)
+        .await
+        .expect("asked");
+    assert_eq!(
+        changing.outcome().await,
+        Ok(Outcome::NotKnown(Why::NoJournal))
+    );
 }

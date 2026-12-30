@@ -561,7 +561,8 @@ impl Changer {
                 }
                 Ok(Some((_, _, outcome))) => return outcome,
                 // It is another journal, or none that can be reached.
-                Ok(None) | Err(_) if work.is_stopped() || self.closing.load(Ordering::Relaxed) => {
+                // Before a restart, all are stopped.
+                Ok(None) | Err(_) if work.is_stopped() => {
                     let (written, _) = work.progress();
                     let erases = matches!(
                         work.change,
@@ -966,8 +967,11 @@ impl Changer {
                 work.done.store(view.written(), Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(20));
             }
-            tool.join()
-                .unwrap_or_else(|_| Err(Refused::Failed("the resize failed".to_owned())))
+            let resized = tool
+                .join()
+                .unwrap_or_else(|_| Err(Refused::Failed("the resize failed".to_owned())));
+            work.done.store(view.written(), Ordering::Relaxed);
+            resized
         });
         resized.map_err(|refused| why(&view, refused))?;
         let pieces = view.held()?;
@@ -1045,7 +1049,7 @@ impl Changer {
             .saturating_sub(MIB)
             .max(from + engine::held(length));
         let clear = [(last, from + length - last)];
-        let patient = Patient::new(self, None);
+        let patient = Patient::new(self, Some(&work.stop));
         let mut fed = work.fed.lock().unwrap_or_else(PoisonError::into_inner);
         let mut image = match &work.change {
             Change::Image { length: said, .. } => Some(Image::new(work, &mut fed, *said, length)),
@@ -1163,7 +1167,8 @@ impl Changer {
             work.change,
             Change::Format { number: None, .. } | Change::Image { number: None, .. }
         );
-        // The table can have the part or not by now, so it is known by where it is.
+        // The table can have the part or not by now, or by another number, so it is known by where it is.
+        let part = number_of(&work.change).and_then(|number| found.listed.part(number));
         let start = match (&state, &work.change) {
             _ if whole => None,
             (State::Erasing { from, .. }, _) => Some(*from),
@@ -1178,9 +1183,7 @@ impl Changer {
                 _,
             ) => Some(start.at),
             (_, Change::Make { start, .. }) => Some(*start),
-            (_, change) => number_of(change)
-                .and_then(|number| found.listed.part(number))
-                .map(|part| part.start),
+            _ => part.map(|part| part.start),
         };
         if self.is_busy(name, &found.listed) {
             return Err(Why::Busy);
@@ -1202,16 +1205,9 @@ impl Changer {
             return Err(Why::InUse((*by).clone()));
         }
         if let Some(start) = start {
-            let at_least = number_of(&work.change)
-                .and_then(|number| found.listed.part(number))
-                .map_or(1, |part| part.length);
-            let length = match &work.change {
-                Change::Make { length, .. } | Change::Resize { length, .. } => {
-                    at_least.max(*length)
-                }
-                _ => at_least,
-            };
-            found.listed.is_free(start, length)?;
+            found
+                .listed
+                .is_free(start, part.map_or(1, |part| part.length))?;
         }
         let claimed = self.claim(&found, whole, start)?;
         found.disk.forget().map_err(|error| disk_failed(&error))?;
@@ -1224,11 +1220,9 @@ impl Changer {
                 let went = if way == Way::Finish {
                     Ok(())
                 } else {
+                    self.computer.take_up(&found.name);
                     Err(End::Not(Why::Stopped))
                 };
-                if way == Way::Reverse {
-                    self.computer.take_up(&found.name);
-                }
                 Ok(self.over(name, work, &found, went))
             }
             (

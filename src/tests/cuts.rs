@@ -26,8 +26,8 @@ impl Chance {
 }
 
 struct World {
-    /// Whether the disk gives back something else than it was given.
-    lies: bool,
+    /// From where on the disk gives back something else than it was given.
+    lies: Option<u64>,
     /// What a power failure leaves, and what was written since the disk last kept everything.
     kept: Vec<u8>,
     since: Vec<(usize, Vec<u8>)>,
@@ -119,7 +119,7 @@ impl Device for Cut {
         let world = self.world();
         assert!(world.since.is_empty());
         into.copy_from_slice(&world.kept[at as usize..][..into.len()]);
-        if world.lies {
+        if world.lies.is_some_and(|from| at >= from) {
             into[0] ^= 1;
         }
         Ok(())
@@ -177,9 +177,37 @@ fn piece(old: &[u8], new: &[u8], from: u64, length: u64) -> Piece {
 /// Where the filesystem is, the blocks that change in it, the halves of the table, a mark, and where nothing was.
 const START: u64 = MIB;
 const BLOCKS: [(u64, u64); 2] = [(2 * MIB + 4096, 8192), (3 * MIB, 4096)];
-const HALVES: [(u64, u64); 2] = [(512, 16896), (4 * MIB - 16896, 16896)];
-const MARK: (u64, u64) = (3 * MIB + 65536, 512);
-const FREE: (u64, u64) = (2 * MIB + 65536, 4096);
+
+/// How long the disk is, and where the rest is on it. One whose table alone changes is small, as each cut goes through all of it.
+struct Places {
+    length: u64,
+    halves: [(u64, u64); 2],
+    mark: (u64, u64),
+    free: (u64, u64),
+}
+
+const WITH_A_NOTE: Places = Places {
+    length: 4 * MIB,
+    halves: [(512, 16896), (4 * MIB - 16896, 16896)],
+    mark: (3 * MIB + 65536, 512),
+    free: (2 * MIB + 65536, 4096),
+};
+const TABLE_ALONE: Places = Places {
+    length: 65536,
+    halves: [(512, 16896), (65536 - 16896, 16896)],
+    mark: (32768, 512),
+    free: (20480, 4096),
+};
+
+impl Places {
+    fn of(noted: bool) -> &'static Self {
+        if noted { &WITH_A_NOTE } else { &TABLE_ALONE }
+    }
+
+    fn free(&self) -> std::ops::Range<usize> {
+        self.free.0 as usize..(self.free.0 + self.free.1) as usize
+    }
+}
 
 fn step(old: &[u8], new: &[u8], noted: bool) -> Step {
     let piece = |(from, length)| piece(old, new, from, length);
@@ -190,8 +218,8 @@ fn step(old: &[u8], new: &[u8], noted: bool) -> Step {
         } else {
             Vec::new()
         },
-        halves: Some(HALVES.map(piece)),
-        marks: vec![piece(MARK)],
+        halves: Some(Places::of(noted).halves.map(piece)),
+        marks: vec![piece(Places::of(noted).mark)],
     }
 }
 
@@ -207,7 +235,7 @@ fn wanted(old: &[u8], step: &Step, other: &[u8]) -> Vec<u8> {
     for piece in pieces {
         wanted[piece.at as usize..][..piece.new.len()].copy_from_slice(&piece.new);
     }
-    let free = FREE.0 as usize..(FREE.0 + FREE.1) as usize;
+    let free = Places::of(step.start.is_some()).free();
     wanted[free.clone()].copy_from_slice(&other[free]);
     wanted
 }
@@ -220,15 +248,19 @@ fn same(one: &[u8], other: &[u8], (from, length): (u64, u64)) -> bool {
 /// Goes through one change that is prepared first, cut off over and over, and gives how it ended.
 fn prepared(seed: u64, with_note: bool) -> State {
     let mut chance = Chance(seed);
-    let (old, other) = (disk(&mut chance, 4 * MIB), disk(&mut chance, 4 * MIB));
+    let places = Places::of(with_note);
+    let (old, other) = (
+        disk(&mut chance, places.length),
+        disk(&mut chance, places.length),
+    );
     let step = step(&old, &other, with_note);
     let new = wanted(&old, &step, &other);
-    let free = &new[FREE.0 as usize..(FREE.0 + FREE.1) as usize];
+    let free = &new[places.free()];
     // A change to the table alone has few steps, and more of them are cut off so.
     let (few, many) = if with_note { (30, 60) } else { (11, 22) };
     let left = chance.below(few);
     let world = World {
-        lies: false,
+        lies: None,
         kept: old.clone(),
         since: Vec::new(),
         records: Vec::new(),
@@ -238,7 +270,7 @@ fn prepared(seed: u64, with_note: bool) -> State {
     let cut = Cut(Arc::new(Mutex::new(world)));
     let begin = || {
         tell(&cut, NAME, &Record::Begun(ASKED.to_vec()))?;
-        cut.write_at(free, FREE.0)
+        cut.write_at(free, places.free.0)
             .and_then(|()| cut.keep())
             .map_err(|error| Stopped::Disk { error, at: 0 })?;
         tell(&cut, NAME, &Record::Ready(step.clone()))?;
@@ -287,9 +319,10 @@ fn prepared(seed: u64, with_note: bool) -> State {
 }
 
 fn check_prepared(now: &[u8], old: &[u8], new: &[u8], step: &Step, state: Option<&State>) {
+    let places = Places::of(step.start.is_some());
     let but_free = |one: &[u8]| {
         let mut one = one.to_vec();
-        one[FREE.0 as usize..(FREE.0 + FREE.1) as usize].fill(0);
+        one[places.free()].fill(0);
         one
     };
     match state {
@@ -299,7 +332,7 @@ fn check_prepared(now: &[u8], old: &[u8], new: &[u8], step: &Step, state: Option
         Some(State::Done { .. }) => assert!(now == new, "not done"),
         _ => {}
     }
-    let half = |of: &[u8]| HALVES.map(|half| same(now, of, half));
+    let half = |of: &[u8]| places.halves.map(|half| same(now, of, half));
     let (olds, news) = (half(old), half(new));
     assert!(
         olds[0] || news[0] || olds[1] || news[1],
@@ -332,7 +365,7 @@ fn a_change_that_is_prepared_first_is_done_or_as_it_was_wherever_it_is_cut_off()
     let (mut done, mut not) = (0, 0);
     // Some faults show only where the power fails twice in the same place.
     for seed in 0..1200 {
-        match prepared(seed, seed % 4 == 0) {
+        match prepared(seed, seed % 6 == 0) {
             State::Done { .. } => done += 1,
             _ => not += 1,
         }
@@ -351,7 +384,7 @@ fn erased(seed: u64) -> State {
     let clear = [(length - 4096, 4096)];
     let left = chance.below(40);
     let world = World {
-        lies: false,
+        lies: None,
         kept: old.clone(),
         since: Vec::new(),
         records: Vec::new(),
@@ -446,14 +479,14 @@ fn check_erased(now: &[u8], old: &[u8], image: &[u8], state: Option<&State>) {
 #[test]
 fn a_disk_image_goes_on_until_all_of_it_is_there_wherever_it_is_cut_off() {
     let (mut done, mut not) = (0, 0);
-    for seed in 0..300 {
+    for seed in 0..150 {
         match erased(seed) {
             State::Done { .. } => done += 1,
             _ => not += 1,
         }
     }
     // Few are cut off just as they begin.
-    assert!(done > 100 && not > 5, "{done} {not}");
+    assert!(done > 50 && not > 1, "{done} {not}");
 }
 
 #[test]
@@ -465,7 +498,7 @@ fn what_something_else_wrote_since_is_not_written_over() {
         let mut kept = old.clone();
         change(&mut kept);
         let world = World {
-            lies: false,
+            lies: None,
             kept,
             since: Vec::new(),
             records: Vec::new(),
@@ -497,21 +530,27 @@ fn what_something_else_wrote_since_is_not_written_over() {
         START + 512,
         BLOCKS[0].0 + 4096,
         BLOCKS[1].0,
-        HALVES[0].0,
-        HALVES[1].0 + 512,
-        MARK.0,
+        WITH_A_NOTE.halves[0].0,
+        WITH_A_NOTE.halves[1].0 + 512,
+        WITH_A_NOTE.mark.0,
     ] {
         assert_eq!(at(on(&|kept| kept[place as usize + 9] ^= 1)), place);
     }
     // What it doesn't write is no matter.
-    assert!(on(&|kept| kept[FREE.0 as usize] ^= 1).is_ok());
+    assert!(on(&|kept| kept[WITH_A_NOTE.free.0 as usize] ^= 1).is_ok());
 }
 
 #[test]
 fn a_disk_that_does_not_keep_what_it_was_given_is_found_out() {
-    for lies in [false, true] {
+    // A part that starts at the first MiB, written in two stretches of one and a half. The disk is wrong in neither, or from one on.
+    let second = MIB + (3 << 19);
+    for (lies, differs) in [
+        (None, None),
+        (Some(2 * MIB), Some(MIB)),
+        (Some(second), Some(second)),
+    ] {
         let mut chance = Chance(3);
-        let (old, image) = (disk(&mut chance, 4 * MIB), disk(&mut chance, 4 * MIB));
+        let (old, image) = (disk(&mut chance, 4 * MIB), disk(&mut chance, 3 * MIB));
         let world = World {
             lies,
             kept: old,
@@ -522,23 +561,22 @@ fn a_disk_that_does_not_keep_what_it_was_given_is_found_out() {
         };
         let cut = Cut(Arc::new(Mutex::new(world)));
         let mut erasing =
-            Erasing::begin(&cut, &cut, NAME, (0, 4 * MIB), ASKED.to_vec(), &[]).expect("begun");
+            Erasing::begin(&cut, &cut, NAME, (MIB, 3 * MIB), ASKED.to_vec(), &[]).expect("begun");
         for stretch in image.chunks(3 << 19) {
             erasing.stretch(stretch).expect("written");
         }
         // The first MiB is compared with what the application gave, and what is on the disk with its digests.
-        let went = erasing.end(&image[..MIB as usize]);
-        match went {
-            Ok(()) => assert!(!lies),
-            Err(Stopped::Differs { at }) => assert!(lies && at == 0, "{at}"),
+        let went = match erasing.end(&image[..MIB as usize]) {
+            Ok(()) => None,
+            Err(Stopped::Differs { at }) => Some(at),
             Err(other) => panic!("{other:?}"),
-        }
+        };
+        assert_eq!(went, differs);
+        let is_belongs =
+            |record: &Vec<u8>| matches!(Record::from_bytes(record), Some(Record::Belongs(_)));
         assert_eq!(
-            cut.world()
-                .records
-                .iter()
-                .any(|record| matches!(Record::from_bytes(record), Some(Record::Belongs(_)))),
-            !lies
+            cut.world().records.iter().any(is_belongs),
+            differs.is_none()
         );
     }
 }

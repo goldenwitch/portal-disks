@@ -577,7 +577,7 @@ async fn all_text_counts() {
     let kind = || "x".repeat(32);
     let of_disk = |says: Says| [a_disk("a"), Says::Gpt, says];
     // What each has of text, in bytes.
-    let each: [(Says, usize); 8] = [
+    let each: [(Says, usize); 9] = [
         (
             disks::Part {
                 number: 1,
@@ -604,6 +604,7 @@ async fn all_text_counts() {
         (disks::Under { device: name() }.into(), 256),
         (disks::Open { program: name() }.into(), 256),
         (Says::Held, 0),
+        (disks::Protected { reason: name() }.into(), 256),
     ];
     for (says, length) in each {
         assert_eq!(

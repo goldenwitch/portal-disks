@@ -374,6 +374,11 @@ fn a_gpt_that_makes_no_sense_is_none() {
     none(&|header, _| header[12] = 91);
     none(&|header, _| (header[12], header[13]) = (1, 2));
     none(&|header, _| header[24] = 2);
+    // Too small, though all else about them is as it says.
+    none(&|header, entries| {
+        header[84] = 127;
+        entries.truncate(127 * 128);
+    });
     // Entries that are too small, too many, or not on the disk.
     none(&|header, _| header[84] = 127);
     none(&|header, _| header[82] = 1);
@@ -454,4 +459,80 @@ fn no_bytes_make_it_panic() {
         }
         holds::read(&held).expect("read");
     }
+}
+
+#[test]
+fn a_table_has_a_thousand_and_twenty_four_parts_at_most() {
+    for (count, is_read) in [(1024_u32, true), (1025, false)] {
+        let held = gpt(512, |header, entries| {
+            header[80..84].copy_from_slice(&count.to_le_bytes());
+            entries.resize(count as usize * 128, 0);
+        });
+        assert_eq!(
+            matches!(table::read(&held, 512).expect("read"), Table::Gpt(_)),
+            is_read
+        );
+    }
+}
+
+#[test]
+fn a_gpt_can_be_told_of_in_any_entry_of_the_first_sector() {
+    for slot in 0..4 {
+        let mut held = gpt(512, |_, _| {});
+        held.bytes[450] = 0;
+        held.bytes[446 + 16 * slot + 4] = 0xEE;
+        assert!(
+            matches!(table::read(&held, 512).expect("read"), Table::Gpt(_)),
+            "{slot}"
+        );
+    }
+}
+
+#[test]
+fn a_new_table_leaves_room_for_itself_at_both_ends() {
+    use crate::edit::Gpt;
+    let empty = Held::of(vec![0; 4 * MIB as usize]);
+    let last = 4 * MIB / 512 - 1;
+    let halves = |start: u64, end: u64| {
+        let mut table = Gpt::empty(512);
+        table
+            .make(start * 512, (end - start) * 512, false, "")
+            .expect("made");
+        table.halves(&empty).expect("read")
+    };
+    // The first sector, a header and 32 sectors of entries, and the last two of these again at the end.
+    assert!(halves(33, 100).is_none());
+    assert!(halves(34, 100).is_some());
+    assert!(halves(100, last - 32).is_some());
+    assert!(halves(100, last - 31).is_none());
+    let [first, second] = halves(34, 100).expect("fits");
+    let number =
+        |of: &[u8], at: usize| u64::from_le_bytes(of[at..at + 8].try_into().expect("eight"));
+    assert_eq!(
+        (first.at, first.new.len(), second.at, second.new.len()),
+        (0, 34 * 512, (last - 32) * 512, 33 * 512)
+    );
+    // Each header says where it is, where the other is, and from where to where parts can be.
+    let (one, other) = (&first.new[512..], &second.new[32 * 512..]);
+    assert_eq!(
+        [24, 32, 40, 48, 72].map(|at| number(one, at)),
+        [1, last, 34, last - 33, 2]
+    );
+    assert_eq!(
+        [24, 32, 40, 48, 72].map(|at| number(other, at)),
+        [last, 1, 34, last - 33, last - 32]
+    );
+}
+
+#[test]
+fn what_is_in_use_is_counted_from_any_block() {
+    let mut in_use = crate::view::InUse::none(16 * 4096);
+    in_use.take(5);
+    in_use.take(6);
+    in_use.free(6);
+    let count = |from: u64, to: u64| in_use.bytes(from * 4096, to * 4096);
+    assert_eq!(
+        (count(0, 16), count(5, 6), count(6, 16), count(0, 5)),
+        (4096, 4096, 0, 0)
+    );
 }

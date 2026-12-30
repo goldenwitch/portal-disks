@@ -260,6 +260,9 @@ fn what_is_in_the_way_is_said_first() {
         Err(Why::InUse(Use::Swap))
     );
     assert_eq!(used.allows(&format(None, "")), Err(Why::InUse(Use::Swap)));
+    // What is right beside it can be changed.
+    assert_eq!(used.allows(&make(30, 10)), Ok(()));
+    assert_eq!(used.allows(&make(60, 1)), Ok(()));
     // A program that has the disk open can be one that watches it.
     let watched = change(&|disk| disk.uses = vec![Use::Open("smartd".to_owned())]);
     assert_eq!(watched.allows(&Change::Delete { number: 1 }), Ok(()));

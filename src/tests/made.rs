@@ -679,3 +679,71 @@ async fn a_table_is_there_on_a_disk_of_two_mebibytes_and_on_none_smaller() {
     computer.put("sys/block/sda/size", "4095");
     assert_eq!(computer.only().await.has, Has::Whole(Holds::Unknown));
 }
+
+#[tokio::test]
+async fn an_extended_part_that_is_not_on_the_disk_has_no_parts() {
+    let computer = Computer::new();
+    let disk = computer.disk("sda", 10, "x");
+    write(
+        &disk,
+        0,
+        &sector([slot(0x83, 2048, 2048), slot(5, 400_000, 100), NONE, NONE]),
+    );
+    assert_eq!(numbered(&computer.only().await), [(1, 2048, 2048)]);
+    // It can begin in the last sector.
+    write(
+        &disk,
+        0,
+        &sector([slot(0x83, 2048, 2048), slot(5, 20479, 100), NONE, NONE]),
+    );
+    write(
+        &disk,
+        20479 * 512,
+        &sector([slot(0x83, 0, 1), NONE, NONE, NONE]),
+    );
+    assert_eq!(
+        numbered(&computer.only().await),
+        [(1, 2048, 2048), (5, 20479, 1)]
+    );
+    // Nor is one there that begins where the disk ends.
+    write(
+        &disk,
+        0,
+        &sector([slot(0x83, 2048, 2048), slot(5, 20480, 100), NONE, NONE]),
+    );
+    assert_eq!(numbered(&computer.only().await), [(1, 2048, 2048)]);
+}
+
+#[tokio::test]
+async fn the_last_two_entries_of_an_extended_part_count_up_to_its_very_end() {
+    let computer = Computer::new();
+    let disk = computer.disk("sda", 10, "x");
+    write(&disk, 0, &sector([slot(5, 4096, 2048), NONE, NONE, NONE]));
+    let link = |third, fourth| {
+        write(
+            &disk,
+            4096 * 512,
+            &sector([slot(0x83, 1, 10), slot(0x83, 2040, 100), third, fourth]),
+        )
+    };
+    link(slot(0x83, 2000, 48), slot(0x83, 2000, 49));
+    let mut parts = numbered(&computer.only().await);
+    parts.sort_unstable();
+    assert_eq!(parts, [(5, 4097, 10), (6, 6136, 100), (7, 6096, 48)]);
+}
+
+#[tokio::test]
+async fn a_table_that_makes_sense_as_it_is_is_read_so_whatever_else_it_could_be() {
+    let computer = Computer::new();
+    let disk = computer.disk("sda", 40, "x");
+    write(
+        &disk,
+        0,
+        &sector([slot(0x83, 2048, 4096), NONE, NONE, NONE]),
+    );
+    // There is a filesystem where the part is, and one where it would be if the sectors were of 4096 bytes.
+    for at in [MIB, 8 * MIB] {
+        fill(&disk, at, 2, "mke2fs", &["-q", "-t", "ext4"]);
+    }
+    assert_eq!(numbered(&computer.only().await), [(1, 2048, 4096)]);
+}

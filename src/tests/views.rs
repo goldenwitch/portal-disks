@@ -254,3 +254,50 @@ fn a_view_leaves_nothing_behind() {
     drop(view);
     assert!(!is_mounted() && !folder.exists());
 }
+
+#[test]
+fn a_view_of_what_is_to_be_erased_shows_none_of_what_is_there() {
+    let disk = Disk::new(4);
+    let view = View::blank(
+        disk.disk.clone(),
+        (MIB, 3 * MIB),
+        InUse::all(),
+        64 * MIB,
+        disk.folder.path(),
+    )
+    .expect("shown");
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(view.file())
+        .expect("opened");
+    // A few bytes, around which a tool counts on zeros.
+    std::os::unix::fs::FileExt::write_all_at(&file, b"tool", 100).expect("written");
+    let first = view.first(MIB).expect("read");
+    assert_eq!(&first[100..104], b"tool");
+    assert!(first.iter().filter(|&&byte| byte != 0).count() == 4);
+    let shown = std::fs::read(view.file()).expect("read");
+    assert!(
+        shown[..MIB as usize] == first && shown[MIB as usize..].iter().all(|&byte| byte == 0xA5)
+    );
+}
+
+#[test]
+fn what_an_ext4_filesystem_has_in_use_is_what_it_says() {
+    let (disk, _) = with_a_file(Format::Ext4);
+    let view = disk.view((10 * MIB, 40 * MIB), InUse::all());
+    let said = run("dumpe2fs", &["-h"], &view.file(), &NEVER).expect("read");
+    let said = String::from_utf8(said).expect("text");
+    let count = |what: &str| -> u64 {
+        let line = said
+            .lines()
+            .find_map(|line| line.strip_prefix(what))
+            .expect("said");
+        line.trim().parse().expect("a number")
+    };
+    let in_use = Format::Ext4
+        .in_use(&view.file(), 40 * MIB, &NEVER)
+        .expect("known");
+    let used = count("Block count:") - count("Free blocks:");
+    assert_eq!(in_use.bytes(0, 40 * MIB), used * 4096);
+}
