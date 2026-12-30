@@ -11,8 +11,8 @@ use super::MIB;
 use super::made::{Computer, parts, text, tool};
 use crate::linux::Linux;
 use crate::{
-    Change, Client, ClientJournal, Disk, FolderJournal, Format, Is, Name, NotAnswered, Outcome,
-    Said, Server, Why, disks,
+    Change, Client, ClientJournal, Disk, FolderJournal, Format, Is, Journal as _, Name,
+    NotAnswered, Outcome, Said, Server, Why, disks,
 };
 
 const DONE: Outcome = Outcome::Done {
@@ -302,6 +302,17 @@ async fn a_client_that_keeps_no_journal_changes_nothing() {
         .run(client)
         .expect("the client");
     let serving = pair.server.bindings().run(serving).expect("the server");
+    // What the other computer says of each record is waited for.
+    let journal = ClientJournal::new(serving.kinds());
+    let told = tokio::task::spawn_blocking(move || {
+        let name = Name::new();
+        [journal.add(name, b"record"), journal.erase(name)]
+            .map(|told| told.expect_err("no journal").to_string())
+    });
+    assert_eq!(
+        told.await.expect("told"),
+        ["this computer keeps no journal"; 2]
+    );
     pair.server.attach(ClientJournal::new(serving.kinds()));
     let asking = Client::new(client.kinds());
     let disk = asking

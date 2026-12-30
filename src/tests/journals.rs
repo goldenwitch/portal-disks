@@ -84,3 +84,27 @@ fn records_that_come_at_once_are_all_kept() {
     });
     assert_eq!(journal.records(name).expect("read").len(), 80);
 }
+
+#[test]
+fn what_can_not_be_read_or_erased_is_not_taken_for_nothing() {
+    let (folder, journal) = journal();
+    let name = Name::new();
+    let file = folder.path().join("journal").join(format!("{name}.change"));
+    fs::create_dir(&file).expect("made");
+    journal.records(name).expect_err("no file");
+    journal.erase(name).expect_err("no file");
+    fs::remove_dir(&file).expect("removed");
+    assert_eq!(journal.records(name).expect("read").len(), 0);
+    journal.erase(name).expect("nothing to erase");
+}
+
+/// A name that leads nowhere is told apart from one that isn't there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_leads_in_a_circle_is_an_error() {
+    let (folder, journal) = journal();
+    let name = Name::new();
+    let file = folder.path().join("journal").join(format!("{name}.change"));
+    std::os::unix::fs::symlink(&file, &file).expect("linked");
+    journal.records(name).expect_err("it goes in a circle");
+}

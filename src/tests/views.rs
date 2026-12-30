@@ -331,6 +331,7 @@ fn one_write_over_blocks_of_both_kinds_holds_back_those_in_use() {
         .map(|block| block[0])
         .collect::<Vec<_>>();
     assert_eq!(blocks, [7, 7, 0xA5, 0xA5, 7, 7, 0xA5]);
+    assert_eq!(view.written(), 4 * 4096);
     let held: Vec<_> = view
         .held()
         .expect("read")
@@ -348,7 +349,7 @@ fn one_write_over_blocks_of_both_kinds_holds_back_those_in_use() {
 fn a_tool_that_writes_past_the_end_is_refused_and_where_is_known() {
     let disk = Disk::new(4);
     let view = disk.view((MIB, 2 * MIB), InUse::none(2 * MIB));
-    assert!(!tool_writes(&view, &[7; 4096], 2 * MIB));
+    assert!(!tool_writes(&view, &[7; 8192], 2 * MIB - 4096));
     let Some(crate::view::Failed::Disk { at, .. }) = view.failed() else {
         panic!("it isn't known")
     };
@@ -432,4 +433,17 @@ fn a_tool_has_an_answer_even_if_the_view_goes_wrong() {
         panic!("it isn't known")
     };
     assert_eq!(at, MIB + 8192);
+}
+
+#[test]
+fn a_tool_can_cut_the_file_to_the_size_it_wants() {
+    let disk = Disk::new(4);
+    let view = disk.view((MIB, 2 * MIB), InUse::none(2 * MIB));
+    let sizes = || {
+        let said = run("stat", &["-c", "%s %b"], &view.file(), &NEVER).expect("read");
+        String::from_utf8(said).expect("text").trim().to_owned()
+    };
+    assert_eq!(sizes(), "2097152 4096");
+    run("truncate", &["-s", "8192"], &view.file(), &NEVER).expect("cut");
+    assert_eq!(sizes(), "8192 16");
 }

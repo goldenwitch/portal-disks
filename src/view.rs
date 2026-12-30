@@ -273,11 +273,14 @@ impl Shown {
         while now < end {
             let block = now / BLOCK;
             // As many blocks at once as are free, or one that is held back.
-            let mut next = block + 1;
-            let held = self.in_use.has(block);
-            while !held && next * BLOCK < end && !self.in_use.has(next) {
-                next += 1;
-            }
+            let (held, last) = (self.in_use.has(block), end.div_ceil(BLOCK));
+            let next = if held {
+                block + 1
+            } else {
+                (block..last)
+                    .find(|&next| self.in_use.has(next))
+                    .unwrap_or(last)
+            };
             let until = (next * BLOCK).min(end);
             let piece = &bytes[(now - at) as usize..(until - at) as usize];
             let start = block * BLOCK;

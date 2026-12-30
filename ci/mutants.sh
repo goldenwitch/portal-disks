@@ -46,7 +46,8 @@ run)
         place=(--in-place)
     fi
     # The Rust job runs the tests on the code as it is.
-    cargo mutants --shard "$2" --baseline=skip "${place[@]}" "${changes[@]}"
+    # Those of one place in the code take about as long as each other, so they are dealt out.
+    cargo mutants --shard "$2" --sharding round-robin --baseline=skip "${place[@]}" "${changes[@]}"
     ;;
 *)
     echo "usage: ci/mutants.sh plan | run <n>/<of>" >&2
