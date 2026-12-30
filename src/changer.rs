@@ -476,7 +476,8 @@ impl Changer {
                 let went = match changer.state(name) {
                     Ok(Some(state)) => {
                         // What is in the way is found before anything is written.
-                        unless_passing(&own, || changer.resume(name, &own, state.clone(), way))
+                        changer
+                            .unless_passing(&own, || changer.resume(name, &own, state.clone(), way))
                     }
                     Ok(None) => Err(Why::Stopped),
                     Err(why) => Err(why),
@@ -664,11 +665,7 @@ impl Changer {
     /// The one disk that is `target`, as it is now. `work` can be stopped meanwhile.
     fn find(&self, target: &Target, work: &Work) -> Result<Found, Why> {
         let known = self.computer.disks().map_err(Why::Unlisted)?;
-        let is_it = |known: &crate::server::Known| {
-            let (model, serial) = (known.model.as_str(), known.serial.as_str());
-            (model, serial, known.length) == (&target.model, &target.serial, target.length)
-        };
-        let mut same = known.into_iter().filter(is_it);
+        let mut same = known.into_iter().filter(|known| known.is(target));
         let known = same.next().ok_or(Why::Changed)?;
         if same.next().is_some() {
             return Err(Why::Twins);
@@ -684,6 +681,44 @@ impl Changer {
             .to_change(&name)
             .map_err(|error| disk_failed(&error))?;
         Ok(Found { name, listed, disk })
+    }
+
+    /// Tries again where a program has the disk open, or something that isn't named has it, once that has left it. The system itself looks at a disk
+    /// after each change.
+    fn unless_passing<T>(&self, work: &Work, tries: impl Fn() -> Result<T, Why>) -> Result<T, Why> {
+        let until = Instant::now() + PASSING;
+        loop {
+            let went = tries();
+            let Err(Why::InUse(by @ (Use::Open(_) | Use::Held))) = &went else {
+                return went;
+            };
+            if Instant::now() >= until {
+                return went;
+            }
+            // Each try can open the disk to write, and the system looks at it again when that is closed. So this only asks who has it.
+            loop {
+                if work.is_stopped() {
+                    return Err(Why::Stopped);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                if Instant::now() >= until || !self.is_used(&work.target, by) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Whether `by` has the disk that is `target` in use, or a part of it, as the system says without the disk being opened to write.
+    fn is_used(&self, target: &Target, by: &Use) -> bool {
+        let known = self.computer.disks().unwrap_or_default();
+        known
+            .into_iter()
+            .filter(|known| known.is(target))
+            .any(|mut known| {
+                crate::server::hold(&*self.computer, &mut known);
+                let of_parts = known.parts.iter().flat_map(|part| &part.uses);
+                known.uses.iter().chain(of_parts).any(|user| user == by)
+            })
     }
 
     /// Checks all that can be in the way of a change to `found`, and has what it touches for itself until what this gives is dropped.
@@ -798,7 +833,7 @@ impl Changer {
             return Outcome::NotDone(why);
         }
         let Work { target, change, .. } = work;
-        let went = unless_passing(work, || {
+        let went = self.unless_passing(work, || {
             let found = self.find(target, work)?;
             if found.listed.etag != target.etag {
                 return Err(Why::Changed);
@@ -1400,7 +1435,7 @@ impl Changer {
         let _ranged = self.ranging(work);
         self.wait_for_ranges(work)?;
         let (target, number) = (&work.target, number_of(&work.change).ok_or(Why::NoPart)?);
-        let (found, _claimed) = unless_passing(work, || {
+        let (found, _claimed) = self.unless_passing(work, || {
             let found = self.find(target, work)?;
             if found.listed.etag != target.etag {
                 return Err(Why::Changed);
@@ -1427,23 +1462,6 @@ impl Changer {
             least.next_multiple_of(MIB).min(part.length),
             part.length + after,
         ))
-    }
-}
-
-/// Tries again for a moment where a program has the disk open, or something has it that isn't named. After each change, the system's own look at
-/// what is there now, and leave it.
-fn unless_passing<T>(work: &Work, tries: impl Fn() -> Result<T, Why>) -> Result<T, Why> {
-    let until = Instant::now() + PASSING;
-    loop {
-        let went = tries();
-        let can_pass = matches!(&went, Err(Why::InUse(Use::Open(_) | Use::Held)));
-        if !can_pass || Instant::now() >= until {
-            return went;
-        }
-        if work.is_stopped() {
-            return Err(Why::Stopped);
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

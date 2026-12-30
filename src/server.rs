@@ -83,6 +83,14 @@ pub(crate) struct KnownPart {
     pub(crate) uses: Vec<Use>,
 }
 
+impl Known {
+    /// Whether it is the disk that a change is for, however it was changed in between.
+    pub(crate) fn is(&self, target: &Target) -> bool {
+        let (model, serial) = (self.model.as_str(), self.serial.as_str());
+        (model, serial, self.length) == (&target.model, &target.serial, target.length)
+    }
+}
+
 /// The computer whose disks they are. Its calls can block.
 pub(crate) trait Computer: Send + Sync + 'static {
     fn disks(&self) -> Result<Vec<Known>, String>;
@@ -364,7 +372,7 @@ impl Looked {
 }
 
 /// Adds what the system doesn't name, but has a part or the disk. A disk whose part is in use is never free itself, which says no more.
-fn hold(computer: &dyn Computer, known: &mut Known) {
+pub(crate) fn hold(computer: &dyn Computer, known: &mut Known) {
     for part in &mut known.parts {
         if part.uses.is_empty() && computer.is_held(&part.name) {
             part.uses.push(Use::Held);

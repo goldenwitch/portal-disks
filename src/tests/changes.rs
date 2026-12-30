@@ -1795,7 +1795,13 @@ struct Claims {
     /// Someone has the disk when it is looked at and not when it is claimed, or the other way round.
     is_only_seen: AtomicBool,
     is_only_met: AtomicBool,
+    /// The system looks at a disk for a moment each time that it was open to be changed.
+    looks: AtomicBool,
+    looked: Mutex<Option<std::time::Instant>>,
 }
+
+/// How long the system looks at a disk.
+const LOOK: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// A disk of which each read by a tool takes a while, or fails.
 struct Dying(Box<dyn crate::bytes::Bytes>, bool);
@@ -1821,7 +1827,14 @@ impl crate::server::Computer for Claims {
         if self.says_nothing.load(Ordering::SeqCst) {
             return Err("no /sys".to_owned());
         }
-        self.linux.disks()
+        let mut disks = self.linux.disks()?;
+        let looked = *self.looked.lock().expect("unpoisoned");
+        if looked.is_some_and(|at| at.elapsed() < LOOK) {
+            for disk in &mut disks {
+                disk.uses.push(Use::Open("udev".to_owned()));
+            }
+        }
+        Ok(disks)
     }
     fn is_held(&self, name: &str) -> bool {
         // As the system says of what someone has for himself.
@@ -1838,6 +1851,9 @@ impl crate::server::Computer for Claims {
         })
     }
     fn to_change(&self, name: &str) -> io::Result<Arc<dyn crate::engine::Device>> {
+        if self.looks.load(Ordering::SeqCst) {
+            *self.looked.lock().expect("unpoisoned") = Some(std::time::Instant::now());
+        }
         self.linux.to_change(name)
     }
     fn has(&self, name: &str, folder: &Path) -> bool {
@@ -1872,6 +1888,8 @@ async fn what_a_change_touches_is_claimed_and_no_more() {
         fails: AtomicBool::new(false),
         is_only_seen: AtomicBool::new(false),
         is_only_met: AtomicBool::new(false),
+        looks: AtomicBool::new(false),
+        looked: Mutex::new(None),
     });
     let kept = bench.kept.path().to_owned();
     let watched = |bench: &mut Bench| {
@@ -2109,6 +2127,8 @@ async fn why_no_disk_is_known_is_said_and_a_change_can_go_on_afterwards() {
             fails: AtomicBool::new(false),
             is_only_seen: AtomicBool::new(false),
             is_only_met: AtomicBool::new(false),
+            looks: AtomicBool::new(false),
+            looked: Mutex::new(None),
         });
         let kept = bench.kept.path().to_owned();
         bench.changer = Arc::new(Changer::new(
@@ -2478,6 +2498,8 @@ async fn a_range_that_no_one_waits_for_is_waited_out() {
         fails: AtomicBool::new(false),
         is_only_seen: AtomicBool::new(false),
         is_only_met: AtomicBool::new(false),
+        looks: AtomicBool::new(false),
+        looked: Mutex::new(None),
     });
     let kept = bench.kept.path().to_owned();
     bench.changer = Arc::new(Changer::new(
@@ -2724,6 +2746,8 @@ async fn a_disk_that_answers_slowly_is_listed_and_its_changes_can_be_stopped() {
         fails: AtomicBool::new(false),
         is_only_seen: AtomicBool::new(false),
         is_only_met: AtomicBool::new(false),
+        looks: AtomicBool::new(false),
+        looked: Mutex::new(None),
     };
     let server = crate::Server::of(slow());
     let listed = tokio::spawn(async move { super::listed(&server).await });
@@ -2766,6 +2790,8 @@ async fn where_a_windows_can_be_asleep_nothing_beside_it_is_changed() {
         fails: AtomicBool::new(true),
         is_only_seen: AtomicBool::new(false),
         is_only_met: AtomicBool::new(false),
+        looks: AtomicBool::new(false),
+        looked: Mutex::new(None),
     };
     let kept = bench.kept.path().to_owned();
     bench.changer = Arc::new(Changer::new(
@@ -2940,6 +2966,8 @@ async fn what_looks_at_a_disk_for_a_moment_is_waited_out() {
         fails: AtomicBool::new(false),
         is_only_seen: AtomicBool::new(false),
         is_only_met: AtomicBool::new(false),
+        looks: AtomicBool::new(false),
+        looked: Mutex::new(None),
     });
     let kept = bench.kept.path().to_owned();
     bench.changer = Arc::new(Changer::new(
@@ -3004,6 +3032,8 @@ async fn a_disk_that_is_taken_is_refused_whenever_that_is_found() {
         fails: AtomicBool::new(false),
         is_only_seen: AtomicBool::new(true),
         is_only_met: AtomicBool::new(false),
+        looks: AtomicBool::new(false),
+        looked: Mutex::new(None),
     });
     let kept = bench.kept.path().to_owned();
     bench.changer = Arc::new(Changer::new(
@@ -3025,4 +3055,29 @@ async fn a_disk_that_is_taken_is_refused_whenever_that_is_found() {
         assert_eq!(cut.why, held);
         assert!(bench.image() == before);
     }
+}
+
+#[tokio::test]
+async fn to_wait_for_a_disk_does_not_have_the_system_look_at_it_again() {
+    let mut bench = Bench::new(40);
+    let claims = Arc::new(Claims {
+        linux: Linux::at(bench.computer.path()),
+        claimed: Mutex::default(),
+        is_taken: AtomicBool::new(false),
+        panics: AtomicBool::new(false),
+        says_nothing: AtomicBool::new(false),
+        is_slow: AtomicBool::new(false),
+        fails: AtomicBool::new(false),
+        is_only_seen: AtomicBool::new(false),
+        is_only_met: AtomicBool::new(false),
+        looks: AtomicBool::new(true),
+        looked: Mutex::new(None),
+    });
+    let kept = bench.kept.path().to_owned();
+    bench.changer = Arc::new(Changer::new(claims, Arc::new(|_, _| None), 256 * MIB, kept));
+    bench.changer.attach(Some(bench.journal.clone()));
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    // One change right after the other, each to the whole disk.
+    assert_eq!(bench.make(format(None, None)).await, DONE);
+    assert_eq!(bench.make(format(None, None)).await, DONE);
 }
