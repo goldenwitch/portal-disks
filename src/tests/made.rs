@@ -154,6 +154,7 @@ fn holds(kind: &str, name: &str) -> Holds {
         kind: kind.to_owned(),
         name: name.to_owned(),
         used: None,
+        asleep: Some(false),
     }
 }
 
@@ -240,6 +241,7 @@ async fn a_disk_is_listed_with_its_parts_what_is_on_them_and_the_space_between()
         kind,
         name,
         used: Some(used),
+        asleep: Some(false),
     } = &each[3].holds
     else {
         panic!("{each:?}")

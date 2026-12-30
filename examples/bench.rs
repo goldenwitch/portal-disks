@@ -20,7 +20,7 @@
 mod on_linux {
     use std::error::Error;
     use std::fs::File;
-    use std::io::{self, Read, Seek, SeekFrom};
+    use std::io::{self, Read};
 
     use contracts_behaviors::testing::sides_as;
     use contracts_portal::memory::Memory;
@@ -267,9 +267,8 @@ mod on_linux {
                 Said::Far { done, of } => {
                     println!("far {} {}", done / MIB, of.unwrap_or_default() / MIB)
                 }
-                Said::Wants { from } => {
+                Said::Wants => {
                     let mut file = File::open(file.ok_or("a disk image is wanted")?)?;
-                    file.seek(SeekFrom::Start(from))?;
                     let mut feeding = changing.feed().await?;
                     let mut bytes = vec![0; 1 << 20];
                     tokio::spawn(async move {

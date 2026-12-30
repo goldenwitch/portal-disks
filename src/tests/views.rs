@@ -473,3 +473,15 @@ fn the_size_of_a_cluster_is_read_from_the_filesystem() {
         assert_eq!(size(name, sector, sectors), None, "{sector} {sectors}");
     }
 }
+
+#[test]
+fn a_disk_that_is_only_looked_at_can_be_read_and_not_written() {
+    let disk = Disk::new(1);
+    let looked = crate::server::ReadOnly(disk.disk.clone());
+    assert_eq!(looked.length(), MIB);
+    let mut bytes = [0; 4];
+    looked.read_back(&mut bytes, 512).expect("read");
+    assert_eq!(bytes, [0xA5; 4]);
+    looked.write_at(&[1; 512], 0).expect_err("only looked at");
+    assert!(disk.bytes().iter().all(|&byte| byte == 0xA5));
+}

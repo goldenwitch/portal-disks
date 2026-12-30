@@ -6,7 +6,6 @@ exclude_re = [
     "is_held",
     "take_up",
     "tells?_the_system",
-    "with_loops",
     "forget -> io::Result",
     "in <impl Computer for Linux>::claim",
     "<impl Device for Opened>::keep",

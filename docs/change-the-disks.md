@@ -93,7 +93,7 @@ async fn resize<S: Session>(
     loop {
         match changing.next().await? {
             Said::Far { done, of } => println!("{done} of {of:?} bytes"),
-            Said::Wants { .. } => {}
+            Said::Wants => {}
             Said::Over(Outcome::Done { windows_checks, .. }) => {
                 println!("Done.");
                 if windows_checks {
@@ -129,8 +129,12 @@ fn a_new_part(start: u64, length: u64) -> Change {
 - **Places and lengths** are in bytes. A part starts at a whole MiB, and its length is rounded down to one.
 - **`NotDone(Unclosed)`** is for an ext4 filesystem that wasn't closed properly. Once the person agrees, the
   application asks for `Change::Mend`, and then for the resize again.
+- **`NotDone(Asleep)`** says that a system is asleep on another part of the disk, and `NotDone(Unsure)` that a Windows
+  can be, which the server can't tell. A sleep can be discarded beside another one, so of two each can.
 - **`NotKnown`** says that the journal can't be read, or that the server itself failed. The application asks again by
   the same name once it can.
+- **A name is one change's.** Asked for again by its name, a change isn't made twice. Another change by the same name
+  is refused, as `OtherChange`.
 - **An outcome stays in the journal** until the application forgets it. Until then `follow` gives it again.
 - **Dropping a `Changing` doesn't stop the change.** `stop` does, unless it is in its last step.
 - **Three changes can be followed at once** in one session, and one disk image given. `make`, `finish`, `reverse`,
@@ -150,17 +154,15 @@ use portal_disks::{Changing, NotAnswered, Outcome, Said};
 
 async fn write<S: Session>(
     mut changing: Changing<S>,
-    mut read_from: impl AsyncFnMut(u64) -> Option<Vec<u8>>,
+    mut next_bytes: impl AsyncFnMut() -> Option<Vec<u8>>,
 ) -> Result<Outcome, NotAnswered> {
     loop {
         match changing.next().await? {
-            Said::Wants { from } => {
+            Said::Wants => {
                 // It waits until there is room for it. If the change was over by then, what comes next says so.
                 let Ok(mut feeding) = changing.feed().await else { continue };
-                let mut at = from;
-                // Meanwhile the change says how far it is, and whether it has ended.
-                while let Some(bytes) = read_from(at).await {
-                    at += bytes.len() as u64;
+                // From the first byte on, also where some of it is there already. Meanwhile the change says how far it is.
+                while let Some(bytes) = next_bytes().await {
                     if feeding.give(&bytes).await.is_err() {
                         break;
                     }
@@ -177,15 +179,15 @@ async fn write<S: Session>(
 
 - **Its length** is in `Change::Image` if it is known. One that turns out to be another is cut off, as `OtherImage`.
 - **Nothing is erased** until the first 16 MiB have come, or all of a shorter one.
-- **`Wants` comes once.** An application that shows how far it is gives the bytes in a task of its own, and calls
-  `next` meanwhile.
+- **`Wants` comes once,** and only the first to call `feed` gives the disk image. Where another client gives it, `end`
+  fails, and the change says what came of it. An application that shows how far it is gives the bytes in a task of its
+  own, and calls `next` meanwhile.
 - **Nothing is wiped.** Most of what a change erases stays on the disk until something else is written there, and a
   tool can recover it.
 - **`format: None`** empties a part, and puts no filesystem on it. For a whole disk, it is the only one: that gives
   the disk an empty table, and a filesystem goes on a part.
-- **To try it on a file,** `losetup --find --show --partscan` makes a disk of one, and `Server::with_loops` lists
-  those too. The computer's own disks are still listed, and can be changed. Such disks have no model or serial, so two
-  of the same size can't be told apart, and neither is changed.
+- **To try it,** a virtual machine has disks that no one misses. The library sees and changes the same disks wherever
+  it runs, and has no way to try a change without making it.
 - **[`examples/bench.rs`](../examples/bench.rs)** has both sides in one program, which lists and changes the disks of
   the computer that it runs on.
 
@@ -222,9 +224,11 @@ async fn go_on<S: Session>(client: &Client<S>, finish: bool) -> Result<(), NotAn
 ```
 
 - **A disk with a change that was cut off** isn't changed otherwise until that is finished, reversed or forgotten.
-- **A disk image** is wanted from where it stopped. The application makes sure that it is still the same one, by the
-  `mark` that it gave with it. With another one, `finish` leaves a mix of the two and says `Done`. `finish_the_same`
-  wants it from its start, and finds that out.
+- **A disk image is given from its start again,** by the same `write`. What the disk has of it already is compared
+  with it, by the SHA-256 of each 16 MiB, and isn't sent. If it is another one, `give` or `end` says `OtherImage`,
+  nothing is written, and the change stays cut off. An application that kept no copy has to download it again.
+- **Whether a disk image is any good** isn't known to the library. The application checks it against what its
+  publisher says of it, before it asks for the change.
 - **One that is reversed** has the outcome `NotDone(Stopped)`: the disk has what it had.
 
 ## Restart the server

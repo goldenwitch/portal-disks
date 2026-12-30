@@ -11,6 +11,12 @@ RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as de
 when, they appear in all capitals, as shown here. The other words with a meaning of their own are in [the
 vocabulary](vocabulary.md).
 
+## Who decides
+
+**The library makes no permanent change to a disk that a person didn't ask for.** It begins, finishes and reverses
+nothing by itself, and what was cut off stays as it is until someone chooses. The library can't see the person, so the
+client's application has their agreement before it asks for a change, and says before that what the change erases.
+
 ## The two computers
 
 - The **server** is the computer that has the disks. It runs Linux, and the library needs root there. On another
@@ -65,7 +71,9 @@ The client asks for one **change** at a time to a disk. It is one of these:
   another part is changed, so that a system that starts from it still finds it.
 - The client's library gives each change a random **name**. A request that comes twice by one name is one change. By
   that name the application can ask how far the change is, stop it, and ask for the outcome, in a later session too.
-- The server's application can ask for the same changes, and sees all that are under way.
+- Another change by a name that is taken is refused, and says nothing of the change that has it.
+- Only a client asks for changes. The server's application sees all that are under way, protects what isn't to be
+  changed, and can stop them all before a restart.
 
 How small and how large a part can be is a question of its own, since the server has to read the filesystem to answer,
 which can take minutes. The answer is two sizes, or what is in the way.
@@ -220,6 +228,8 @@ replaced](changes.md#erasing).
   system doesn't mount it.
 - A server MUST NOT go by what its system remembers of a disk from before the change had it for itself. The system
   remembers a disk and each of its parts apart, so what was written to a part isn't seen in the disk.
+- A disk image that was cut off MUST be gone on with only if what the disk has of it is the start of the one that is
+  given. The server says the SHA-256 of each stretch, and the client compares them.
 - *Done* of a disk image MUST mean that the server read it back from the disk itself, and not from memory, and that it
   was what the application gave.
 - A server MUST refuse every other change to a disk that has one that was cut off, until that is finished, reversed or

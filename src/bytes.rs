@@ -3,7 +3,7 @@
 
 use std::io;
 
-pub(crate) trait Bytes {
+pub(crate) trait Bytes: Send + Sync {
     fn length(&self) -> u64;
     /// Fills `into` with what is at `at`, all of which has to be there.
     fn read_at(&self, into: &mut [u8], at: u64) -> io::Result<()>;
