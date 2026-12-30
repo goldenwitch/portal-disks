@@ -57,12 +57,13 @@ The client asks for one **change** at a time to a disk. It is one of these:
 | Format a part | Puts an empty filesystem on it. | What is on the part |
 | Format a disk | Gives it an empty table. | Everything on the disk, for its systems. It isn't wiped. |
 | Write a disk image | Writes it to a part or a whole disk, and checks it. | What is on the part, or everything on the disk |
-| Mend a filesystem | Brings an ext4 filesystem that wasn't closed properly in order, as Linux does at a start. | Nothing |
+| Mend a filesystem | Brings an ext2, ext3 or ext4 filesystem that wasn't closed properly in order, as Linux does at a start. | Nothing |
 | Discard a sleep | Discards the memory that a sleeping system left on a part. | Unsaved work in that system, and possibly files that were saved shortly before it went to sleep |
 
 - The library knows from the listing what a change erases, so the client's application can say it before it asks for
   the change.
-- NTFS and ext4 filesystems can be resized, and those and FAT be made.
+- NTFS, ext2, ext3 and ext4 filesystems can be resized, and NTFS, ext4 and FAT be made. What is said here of ext4 is
+  so of the other two as well.
 - Nothing is wiped. What a change erases is no longer found by a system, but most of it stays on the disk until
   something else is written there, and a tool can recover it.
 - Tables are GPT. A disk with an MBR table is listed with its parts. A part of it can be formatted or have a disk
@@ -94,7 +95,8 @@ The server checks these before it begins, and says which it was:
   that this can take with it what is on the other disks of the same RAID or LVM. Where a whole disk is one of those,
   it can only be erased as a whole, also if it seems to have parts.
 - **A system is [asleep](#a-system-that-is-asleep) on that disk,** unless the change discards a sleep, or erases a
-  part that a system sleeps on, or the whole disk.
+  part that a system sleeps on where no other sleeps beside it, or the whole disk. Where the server can't tell whether
+  a Windows is, as where the disk can't be read or the tool for it is missing, it refuses the same.
 - **What is on the part doesn't allow a resize:** Windows has to check it first, it is damaged, or it is a kind that
   can't be resized. The server itself looks for a sleeping Windows and for an NTFS filesystem that wasn't closed
   properly, since `ntfsresize` would resize both. An ext4 filesystem with a name that isn't text can't be resized, as
@@ -122,10 +124,10 @@ ordinary shutdown. When such a system wakes, it writes what it remembers over wh
 - Another disk can be changed. The sleeping system may have had it in use, and would then damage it when it wakes, so
   the application tells the person that before they agree. They can discard the sleep first.
 - To **discard** the sleep of Windows, the server first makes the changes that the filesystem's own log has and its
-  files lack, and then removes the file with the memory. What Windows had only in its memory is lost, which can be
-  part of a file that was saved. For Linux, it makes the swap part an ordinary one again. Either is prepared first,
-  with everything that the tools write held back, since the filesystem doesn't say reliably what it has in use until
-  its log is applied. The system then starts anew.
+  files lack, and then clears the start of the file with the memory, by which Windows knows it. What Windows had only
+  in its memory is lost, which can be part of a file that was saved. For Linux, it makes the swap part an ordinary one
+  again. Either is prepared first, with everything that the tools write held back, since the filesystem doesn't say
+  reliably what it has in use until its log is applied. The system then starts anew.
 - If the log can't be applied, or the filesystem isn't whole afterwards, the outcome is *not done*.
 
 ## Two ways to change a disk

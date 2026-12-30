@@ -2772,3 +2772,24 @@ async fn where_a_windows_can_be_asleep_nothing_beside_it_is_changed() {
     write(&bench.disk, 0, &before);
     assert_eq!(bench.make(format(None, None)).await, DONE);
 }
+
+#[tokio::test]
+async fn a_format_that_holds_back_too_much_erases_nothing() {
+    let mut bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 30, Some(Format::Ext4))).await, DONE);
+    let before = bench.image();
+    let among = |bench: &mut Bench, most| {
+        let (linux, kept) = (
+            Arc::new(Linux::at(bench.computer.path())),
+            bench.kept.path().to_owned(),
+        );
+        bench.changer = Arc::new(Changer::new(linux, Arc::new(|_, _| None), most, kept));
+        bench.changer.attach(Some(bench.journal.clone()));
+    };
+    among(&mut bench, MIB - 1);
+    let to_fat = || format(Some(1), Some(Format::Fat));
+    assert_eq!(bench.make(to_fat()).await, Outcome::NotDone(Why::TooMuch));
+    assert!(bench.image() == before);
+    among(&mut bench, MIB);
+    assert_eq!(bench.make(to_fat()).await, DONE);
+}
