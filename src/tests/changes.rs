@@ -2818,8 +2818,7 @@ async fn a_change_of_another_version_is_not_passed_over() {
     let unread = [records.clone(), vec![vec![99]]].concat();
     // One that a later version begins in a way of its own.
     let later = vec![vec![99], records[1].clone()];
-    let said = format!("it has a change that this version doesn't know, by the name {name}");
-    let unknown = || Why::Journal(said.clone());
+    let unknown = || Why::UnknownChange(name);
     let over = [
         other.clone(),
         vec![crate::engine::Record::Done(Vec::new()).to_bytes()],
@@ -2872,4 +2871,44 @@ async fn a_change_of_another_version_is_not_passed_over() {
     bench.changer.forget(name).expect("forgotten");
     bench.journal.add(name, &records[1]).expect("added");
     assert_eq!(bench.changer.left_over().expect("read").len(), 0);
+}
+
+/// A journal that can't be read once, and then can.
+struct Hiccup {
+    journal: Arc<Cut>,
+    is_over: AtomicBool,
+}
+
+impl Journal for Hiccup {
+    fn changes(&self) -> io::Result<Vec<Name>> {
+        self.journal.changes()
+    }
+    fn records(&self, change: Name) -> io::Result<Vec<Vec<u8>>> {
+        if self.is_over.swap(true, Ordering::SeqCst) {
+            self.journal.records(change)
+        } else {
+            Err(io::Error::other("out of reach"))
+        }
+    }
+    fn add(&self, change: Name, record: &[u8]) -> io::Result<()> {
+        self.journal.add(change, record)
+    }
+    fn erase(&self, change: Name) -> io::Result<()> {
+        self.journal.erase(change)
+    }
+}
+
+#[tokio::test]
+async fn a_change_that_is_over_is_not_left_out_where_the_journal_fails_for_a_moment() {
+    let mut bench = Bench::new(40);
+    let (name, work, _feed) = bench.start(make(2, 10, None)).await;
+    assert_eq!(ended(&work).await, DONE);
+    bench.restart();
+    bench.changer.attach(Some(Arc::new(Hiccup {
+        journal: bench.journal.clone(),
+        is_over: AtomicBool::new(false),
+    })));
+    assert!(matches!(bench.changer.left_over(), Err(Why::Journal(_))));
+    let left = bench.changer.left_over().expect("read");
+    assert_eq!((left.len(), left[0].0, &left[0].3), (1, name, &DONE));
 }

@@ -532,11 +532,7 @@ impl Changer {
         let records = self.records(name)?;
         // As one that another version of the library began. What became of it isn't known, so it isn't passed over. A record that came late,
         // after those of its change were erased, says nothing.
-        let unknown = || {
-            let said =
-                format!("it has a change that this version doesn't know, by the name {name}");
-            Why::Journal(said)
-        };
+        let unknown = || Why::UnknownChange(name);
         let Some(state) = State::of(&records) else {
             let begins =
                 |record: &Vec<u8>| Record::is_first(record) || Record::from_bytes(record).is_none();
@@ -581,6 +577,14 @@ impl Changer {
         Ok(Some((target, change, outcome)))
     }
 
+    fn is_over(&self, name: Name) -> Result<bool, Why> {
+        let state = self.state(name)?;
+        Ok(matches!(
+            state,
+            Some(State::Done { .. } | State::NotDone { .. })
+        ))
+    }
+
     /// Every change that the journal has and no one works on, with its outcome.
     pub(crate) fn left_over(&self) -> Result<Vec<(Name, Target, Change, Outcome)>, Why> {
         let journal = self.journal().ok_or(Why::NoJournal)?;
@@ -599,13 +603,9 @@ impl Changer {
             match self.outcome(name) {
                 Ok(Some((target, change, outcome))) => left.push((name, target, change, outcome)),
                 Ok(None) => {}
-                Err(why) => {
-                    // One that this version doesn't know, and that is over, is in no one's way.
-                    let state = self.state(name)?;
-                    if !matches!(state, Some(State::Done { .. } | State::NotDone { .. })) {
-                        return Err(why);
-                    }
-                }
+                // One that is over is in no one's way.
+                Err(Why::UnknownChange(_)) if self.is_over(name)? => {}
+                Err(why) => return Err(why),
             }
         }
         Ok(left)
