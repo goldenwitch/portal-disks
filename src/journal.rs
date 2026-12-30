@@ -80,6 +80,11 @@ pub trait Journal: Send + Sync {
     /// It isn't safe yet.
     fn add(&self, change: Name, record: &[u8]) -> io::Result<()>;
 
+    /// The folder of the server's own computer that it is in, if it is in one. No change is made to the disk that has it.
+    fn folder(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Erases the records of a change, if it has any.
     ///
     /// # Errors
@@ -176,6 +181,10 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 impl Journal for FolderJournal {
+    fn folder(&self) -> Option<PathBuf> {
+        Some(self.folder.clone())
+    }
+
     fn changes(&self) -> io::Result<Vec<Name>> {
         let mut changes = Vec::new();
         for entry in fs::read_dir(&self.folder)? {

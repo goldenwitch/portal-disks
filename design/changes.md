@@ -30,7 +30,7 @@ flowchart TB
     begun -- "the tool is done: the journal<br/>has the blocks, old and new" --> ready
 
     ready -- "reversed" --> not
-    ready -- "the last step,<br/>or finished" --> done
+    ready -- "the last step, finished,<br/>or found complete" --> done
 
     erasing -- "all of it was<br/>read back" --> done
     erasing -- "cut off before the note<br/>was on the disk" --> nothing
@@ -68,7 +68,11 @@ flowchart TB
 
 - **The disk keeps each of these before the next is written,** and the first part of the note, and of what belongs in
   its place, before the second. The one exception is that the blocks and the first half of the table can go together.
-- **A half of the table that isn't whole is written first.** Otherwise a power failure could leave neither whole.
+- **A half of the table that isn't whole is written first.** Otherwise a power failure could leave neither whole. One
+  that was damaged before the change isn't whole, though it is as it was.
+- **A last step that is found complete is Done,** whichever way the person goes on: only the journal didn't know. What
+  it made can have been used since, and to reverse it would take that away. A part that is being made isn't taken back
+  either once one half of the table has it, as the system then sees it. It is finished.
 - **Making a part, deleting one and formatting a disk have no note.** They write the two halves, and then any
   [marks](how-it-works.md#marks-of-what-was-there) that are to be taken out. A filesystem on a part that is made is
   written before the change is Ready, since it is in free space.
@@ -80,8 +84,10 @@ flowchart TB
    taken out.
 3. For each stretch, the journal is first told that it may be written, and then, once the disk has it, that it is
    there. Formatting a part is one stretch.
-4. The journal is told what belongs in the note's place. It has had the first MiB of a disk image since that came, as
-   it isn't on the disk until the end.
+4. The disk has kept all that the tool or the stretches wrote, and the stretches are read back. If one differs, the
+   journal is told that the disk image is there only as far as that one, and it goes on from there. Then the journal
+   is told what belongs in the note's place. It has had the first MiB of a disk image since that came, as it isn't on
+   the disk until the end.
 5. That is written, its first sector last, and read back.
 
 If the server starts again, the journal's record says where to go on, and the change that was cut off at 5 does 5

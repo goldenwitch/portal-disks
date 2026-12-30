@@ -73,6 +73,9 @@ impl Computer for Made {
         Err(io::Error::other("it is only looked at"))
     }
 
+    fn has(&self, _: &str, _: &std::path::Path) -> bool {
+        false
+    }
     fn claim(&self, _: &str, _: Option<u64>) -> io::Result<Box<dyn Send>> {
         Err(io::Error::other("it is only looked at"))
     }
