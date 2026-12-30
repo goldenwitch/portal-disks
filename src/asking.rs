@@ -162,7 +162,7 @@ impl Source<image::Sending> for Pieces {
 pub enum NotAnswered {
     /// The server says why.
     Refused(Why),
-    /// The server knows no change by that name.
+    /// The server knows no change by that name, or none that it is at work on.
     NoChange,
     /// The session ended. A change can be going on. The application asks for it by its name in the next session.
     Lost,
@@ -309,16 +309,23 @@ pub struct Changing<S: Session> {
     kinds: ClientKinds<S>,
     name: Name,
     heard: Arc<Heard>,
-    id: ConversationId,
+    following: Arc<dyn Followed>,
     over: watch::Receiver<bool>,
     /// Where the disk image was wanted from.
     wanted: u64,
 }
 
-impl<S: Session> Drop for Changing<S> {
+/// The conversation in which a change is followed, which ends once no one follows it.
+trait Followed: Send + Sync {}
+
+impl<S: Session> Followed for Following<S> {}
+
+struct Following<S: Session>(ClientKinds<S>, ConversationId);
+
+impl<S: Session> Drop for Following<S> {
     fn drop(&mut self) {
         // It is refused where the conversation has ended, which is as well.
-        let _ = self.kinds.cancel(self.id, "");
+        let _ = self.0.cancel(self.1, "");
     }
 }
 
@@ -465,10 +472,10 @@ impl<S: Session> Client<S> {
             is_over.send_replace(hearing.hear(said).await);
         });
         Ok(Changing {
+            following: Arc::new(Following(kinds.clone(), id)),
             kinds,
             name,
             heard,
-            id,
             over,
             wanted: 0,
         })
@@ -478,9 +485,12 @@ impl<S: Session> Client<S> {
     ///
     /// # Errors
     ///
-    /// The server is at work on none by that name.
+    /// The server is at work on none by that name, which [`NotAnswered::NoChange`] says.
     pub async fn stop(&self, name: Name) -> Result<(), NotAnswered> {
-        self.settle(disks::Stop { name: name.0 }).await
+        match self.settle(disks::Stop { name: name.0 }).await {
+            Err(NotAnswered::Refused(Why::NoPart)) => Err(NotAnswered::NoChange),
+            went => went,
+        }
     }
 
     /// Has the journal erase its record of a change that is over, once the application needs its outcome no more, or of one that was cut
@@ -650,6 +660,7 @@ impl<S: Session> Changing<S> {
             all,
             ending,
             over: self.over.clone(),
+            _following: self.following.clone(),
         })
     }
 }
@@ -661,6 +672,8 @@ pub struct Feeding {
     /// Whether it was said that this was all.
     ending: Arc<AtomicBool>,
     over: watch::Receiver<bool>,
+    /// The change is followed for as long as its disk image is given, to know when it is over.
+    _following: Arc<dyn Followed>,
 }
 
 impl Feeding {

@@ -20,7 +20,8 @@ pub enum Change {
     Delete { number: u64 },
     /// Moves a part's end, and fits its filesystem to it.
     Resize { number: u64, length: u64 },
-    /// Puts an empty filesystem on a part, or on the whole disk an empty table.
+    /// Puts an empty filesystem on a part, or empties it if `format` is none. Without a number, it gives the whole disk an empty table, and
+    /// `format` has to be none.
     Format {
         number: Option<u64>,
         format: Option<Format>,
@@ -152,6 +153,16 @@ impl Disk {
             change,
             Change::Format { number: None, .. } | Change::Image { number: None, .. }
         );
+        if matches!(
+            change,
+            Change::Format {
+                number: None,
+                format: Some(_),
+                ..
+            }
+        ) {
+            return Err(Why::OnlyPart);
+        }
         if whole {
             // Every part has to be free too.
             let mut uses = self
@@ -368,6 +379,8 @@ pub enum Why {
     Tool(String),
     /// The server can't tell which disks it has, and why.
     Unlisted(String),
+    /// Only a part can have a filesystem put on it. A disk that is formatted has an empty table.
+    OnlyPart,
 }
 
 impl fmt::Display for Why {
@@ -425,6 +438,7 @@ impl fmt::Display for Why {
             Self::Missized => f.write_str("the disk image is divided for sectors of another size"),
             Self::Missing(tool) => write!(f, "the other computer has no {tool}"),
             Self::Tool(said) => f.write_str(said),
+            Self::OnlyPart => f.write_str("only a part can have a filesystem put on it"),
             Self::Unlisted(why) => {
                 write!(f, "the other computer can't tell which disks it has: {why}")
             }
@@ -519,6 +533,10 @@ impl Change {
 
     /// Checks that a name or a mark in it isn't too long.
     pub(crate) fn is_short(&self) -> Result<(), Why> {
+        // The table has room for so much of a part's name.
+        if matches!(self, Self::Make { name, .. } if name.encode_utf16().count() > 36) {
+            return Err(Why::TooLong);
+        }
         let length = match self {
             Self::Make { name, .. } | Self::Format { name, .. } => name.len(),
             Self::Image { mark, .. } => mark.len(),
@@ -711,6 +729,7 @@ impl Why {
             Self::NotMendable => plain(33),
             Self::OddTable => plain(34),
             Self::Unlisted(why) => (35, why.clone(), 0),
+            Self::OnlyPart => plain(36),
         }
     }
 
@@ -751,6 +770,7 @@ impl Why {
             33 => Self::NotMendable,
             34 => Self::OddTable,
             35 => Self::Unlisted(text),
+            36 => Self::OnlyPart,
             _ => return None,
         })
     }

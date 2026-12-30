@@ -49,6 +49,8 @@ pub(crate) struct Work {
     /// Whether a disk image that is gone on with is given from its start, to see that it is the same.
     checks: bool,
     stop: AtomicBool,
+    /// Whether a journal can have anything of it.
+    begun: AtomicBool,
     /// How many bytes are done, and of how many, as far as that is known.
     done: AtomicU64,
     of: AtomicU64,
@@ -67,7 +69,7 @@ pub(crate) struct Work {
 }
 
 impl Work {
-    fn new(target: Target, change: Change) -> Self {
+    pub(crate) fn new(target: Target, change: Change) -> Self {
         let (feed, fed) = channel();
         Self {
             feed,
@@ -78,6 +80,7 @@ impl Work {
             change,
             checks: false,
             stop: AtomicBool::new(false),
+            begun: AtomicBool::new(false),
             done: AtomicU64::new(0),
             of: AtomicU64::new(0),
             most: AtomicU64::new(0),
@@ -437,6 +440,7 @@ impl Changer {
         let (target, change) = of_asked(&state.asked()).ok_or(Why::Changed)?;
         let work = Arc::new(Work {
             checks,
+            begun: AtomicBool::new(true),
             ..Work::new(target, change)
         });
         {
@@ -808,8 +812,8 @@ impl Changer {
                 }
             }
             Err(End::Not(why)) => {
-                // One that the journal has nothing of was never begun.
-                if matches!(self.state(name), Ok(Some(_)) | Err(_)) {
+                // The journal that is there now can be another one, which would be waited for if it were told of what it has nothing of.
+                if work.begun.load(Ordering::Relaxed) {
                     let _ = tell(&Patient::new(self, Some(&work.stop)), name, &not_done(&why));
                 }
                 Outcome::NotDone(why)
@@ -822,6 +826,7 @@ impl Changer {
     /// Prepares a change, and writes it in one last step.
     fn prepare(&self, name: Name, work: &Work, found: &Found) -> Result<(), End> {
         let begun = Patient::new(self, Some(&work.stop));
+        work.begun.store(true, Ordering::Relaxed);
         tell(
             &begun,
             name,
@@ -1148,6 +1153,7 @@ impl Changer {
         let begun = match far {
             None => {
                 let asked = asked(&work.target, &work.change);
+                work.begun.store(true, Ordering::Relaxed);
                 let begun = Erasing::begin(
                     &*found.disk,
                     &until_stopped,
@@ -1316,8 +1322,9 @@ impl Changer {
         }
     }
 
-    /// How small and how large a part can be.
-    pub(crate) fn range(&self, target: &Target, number: u64) -> Result<(u64, u64), Why> {
+    /// How small and how large the part can be that `work` would resize. It goes on until that is stopped.
+    pub(crate) fn range(&self, work: &Work) -> Result<(u64, u64), Why> {
+        let (target, number) = (&work.target, number_of(&work.change).ok_or(Why::NoPart)?);
         let found = self.find(target)?;
         if found.listed.etag != target.etag {
             return Err(Why::Changed);
@@ -1327,15 +1334,14 @@ impl Changer {
             number,
             length: part.length,
         };
-        let work = Work::new(target.clone(), same.clone());
         // No name is this one's.
-        let _claimed = self.check(Name::new(), &found, &same, &work)?;
+        let _claimed = self.check(Name::new(), &found, &same, work)?;
         let kind = format_of(part).ok_or(Why::NotResizable)?;
         let view = self.view(&found, (part.start, part.length), InUse::all())?;
         kind.check(&view.file(), &work.stop)
             .map_err(|refused| why(&view, refused))?;
         if kind == Format::Ext4 {
-            self.is_closed(&work, &found, part, kind)?;
+            self.is_closed(work, &found, part, kind)?;
         }
         let least = kind
             .smallest(&view.file(), &work.stop)

@@ -147,6 +147,11 @@ impl Bench {
         self.computer.only().await
     }
 
+    fn range(&self, target: &crate::Target, number: u64) -> Result<(u64, u64), Why> {
+        let resize = Change::Resize { number, length: 0 };
+        self.changer.range(&Work::new(target.clone(), resize))
+    }
+
     async fn start(&self, change: Change) -> (Name, Arc<Work>, mpsc::Sender<Fed>) {
         let name = Name::new();
         let work = self.changer.begin(name, self.disk().await.target(), change);
@@ -371,7 +376,7 @@ async fn a_part_is_made_smaller_and_larger_with_what_is_on_it() {
         assert_eq!(bench.make(make(2, 60, None)).await, DONE);
         put_file(format, &bench.disk, 2 * MIB, 60);
         let target = bench.disk().await.target();
-        let (least, most) = bench.changer.range(&target, 1).expect("a range");
+        let (least, most) = bench.range(&target, 1).expect("a range");
         assert!(
             (6 * MIB..40 * MIB).contains(&least) && least % MIB == 0,
             "{least}"
@@ -1159,7 +1164,7 @@ async fn a_filesystem_that_was_not_closed_is_mended_first() {
     };
     assert_eq!(bench.make(resize()).await, Outcome::NotDone(Why::Unclosed));
     let target = bench.disk().await.target();
-    assert_eq!(bench.changer.range(&target, 1), Err(Why::Unclosed));
+    assert_eq!(bench.range(&target, 1), Err(Why::Unclosed));
     assert_eq!(bench.make(Change::Mend { number: 1 }).await, DONE);
     assert_eq!(bench.make(resize()).await, DONE);
     assert!(bench.has_file(Format::Ext4, (2 * MIB, 40 * MIB)));
@@ -2050,7 +2055,7 @@ async fn why_no_disk_is_known_is_said_and_a_change_can_go_on_afterwards() {
         ));
         bench.changer.attach(Some(bench.journal.clone()));
         let why = Why::Unlisted("no /sys".to_owned());
-        assert_eq!(bench.changer.range(&target, 1), Err(why.clone()));
+        assert_eq!(bench.range(&target, 1), Err(why.clone()));
         let Outcome::CutOff(cut) = bench.go_on(name, way).await else {
             panic!("it went on")
         };
@@ -2319,4 +2324,40 @@ async fn no_change_is_made_to_the_disk_that_has_the_journal() {
     link("sys/block/sdb");
     fs::remove_dir_all(bench.computer.path().join("sys/block/sda/sda5")).expect("removed");
     assert_eq!(bench.make(make(2, 10, None)).await, DONE);
+}
+
+#[tokio::test]
+async fn what_would_be_dropped_without_a_word_is_refused() {
+    let bench = Bench::new(40);
+    let whole = format(None, Some(Format::Ext4));
+    assert_eq!(bench.make(whole).await, Outcome::NotDone(Why::OnlyPart));
+    let named = |length: usize| Change::Make {
+        start: 2 * MIB,
+        length: 10 * MIB,
+        format: None,
+        // Two of the table's units each.
+        name: "\u{1F4BE}".repeat(length),
+    };
+    assert_eq!(bench.make(named(19)).await, Outcome::NotDone(Why::TooLong));
+    assert_eq!(bench.make(named(18)).await, DONE);
+    assert_eq!(
+        bench.disk().await.part(1).expect("there").name,
+        "\u{1F4BE}".repeat(18)
+    );
+}
+
+#[tokio::test]
+async fn a_range_that_is_stopped_lets_go_of_the_part() {
+    let bench = Bench::new(60);
+    assert_eq!(bench.make(make(2, 50, Some(Format::Ext4))).await, DONE);
+    let target = bench.disk().await.target();
+    let work = Work::new(
+        target,
+        Change::Resize {
+            number: 1,
+            length: 0,
+        },
+    );
+    work.stop();
+    assert_eq!(bench.changer.range(&work), Err(Why::Stopped));
 }

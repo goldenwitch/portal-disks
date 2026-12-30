@@ -22,8 +22,18 @@ use crate::later::cut;
 use crate::{holds, serving, table};
 
 /// The server's bindings for one session, which the application passes with its own.
-pub type ServerBindings =
-    disks::server::Bindings<(), (), (), crate::serving::Taking, Arc<[u8]>, (), (), (), (), ()>;
+pub type ServerBindings = disks::server::Bindings<
+    (),
+    (),
+    (),
+    crate::serving::Taking,
+    Arc<[u8]>,
+    (),
+    crate::serving::Ranging,
+    (),
+    (),
+    (),
+>;
 
 /// The most bytes that are held back in memory, unless the application says otherwise.
 const MOST: u64 = 512 << 20;
@@ -170,7 +180,8 @@ impl Server {
         Self::with(self.computer, self.protects, most, self.among)
     }
 
-    /// Has files that are used as disks, by loop devices, listed and changed too, which an application can be tried on. This is for before
+    /// Has files that are used as disks, by loop devices, listed and changed too, which an application can be tried on. The computer's own disks are listed
+    /// and changed all the same. This is for before
     /// the first session.
     #[must_use]
     pub fn with_loops(self) -> Self {

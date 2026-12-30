@@ -60,6 +60,12 @@ fn joined<S: Session>(server: &Server, kinds: ServerKinds<S>) {
 
 A folder is for one server. Two servers' changes in one would be taken for those of the other.
 
+- **When that session ends,** a change that is under way waits before the next thing that it has to tell the journal.
+  It goes on once a journal that has its records so far is attached, as in the next session with the same client.
+- **`attach` takes the place of the journal before,** so with several clients the application chooses whose it
+  attaches.
+- **`detach`** leaves the server with none, where the application wants no change to begin until it attaches one.
+
 ## Make a change
 
 ```rust
@@ -166,7 +172,13 @@ async fn write<S: Session>(
 - **Nothing is erased** until the first 16 MiB have come, or all of a shorter one.
 - **`Wants` comes once.** An application that shows how far it is gives the bytes in a task of its own, and calls
   `next` meanwhile.
-- **To try it without a disk of your own,** `Server::with_loops` lists files that `losetup` has made disks of too.
+- **`format: None`** empties a part, and puts no filesystem on it. For a whole disk, it is the only one: that gives
+  the disk an empty table, and a filesystem goes on a part.
+- **To try it on a file,** `losetup --find --show --partscan` makes a disk of one, and `Server::with_loops` lists
+  those too. The computer's own disks are still listed, and can be changed. Such disks have no model or serial, so two
+  of the same size can't be told apart, and neither is changed.
+- **[`examples/bench.rs`](../examples/bench.rs)** has both sides in one program, which lists and changes the disks of
+  the computer that it runs on.
 
 ## Go on after a change was cut off
 

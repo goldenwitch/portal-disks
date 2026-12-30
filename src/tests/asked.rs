@@ -89,7 +89,7 @@ fn image(number: Option<u64>, length: u64) -> Change {
 fn format(number: Option<u64>, name: &str) -> Change {
     Change::Format {
         number,
-        format: Some(Format::Ext4),
+        format: number.map(|_| Format::Ext4),
         name: name.to_owned(),
     }
 }
@@ -402,6 +402,7 @@ fn each_why_goes_over_as_it_is_and_is_in_words_of_its_own() {
         Why::NotMendable,
         Why::OddTable,
         Why::Unlisted(said()),
+        Why::OnlyPart,
     ]);
     let mut words: Vec<_> = whys.iter().map(ToString::to_string).collect();
     #[cfg(target_os = "linux")]
