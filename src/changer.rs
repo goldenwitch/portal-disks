@@ -530,8 +530,14 @@ impl Changer {
     /// done, so no one may take it on meanwhile.
     pub(crate) fn outcome(&self, name: Name) -> Result<Option<(Target, Change, Outcome)>, Why> {
         let records = self.records(name)?;
+        // As one that another version of the library began. What became of it isn't known, so it isn't passed over. A record that came late,
+        // after those of its change were erased, says nothing.
+        let unknown = || Why::Journal("it has a change that this version doesn't know".to_owned());
         let Some(state) = State::of(&records) else {
-            return Ok(None);
+            let is_begun = records
+                .first()
+                .is_some_and(|record| Record::is_first(record));
+            return if is_begun { Err(unknown()) } else { Ok(None) };
         };
         // Without a word on it, the server's program ended.
         let stopped = records
@@ -540,9 +546,7 @@ impl Changer {
                 Some(Record::Stopped(why)) => Some(why_not(&why)),
                 _ => None,
             });
-        let Some((target, change)) = of_asked(&state.clone().asked()) else {
-            return Ok(None);
-        };
+        let (target, change) = of_asked(&state.clone().asked()).ok_or_else(unknown)?;
         let cut = |reversible, far: Far| {
             let why = stopped.clone().unwrap_or(Why::Stopped);
             Outcome::CutOff(CutOff {

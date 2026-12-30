@@ -2793,3 +2793,58 @@ async fn a_format_that_holds_back_too_much_erases_nothing() {
     among(&mut bench, MIB);
     assert_eq!(bench.make(to_fat()).await, DONE);
 }
+
+#[tokio::test]
+async fn a_change_of_another_version_is_not_passed_over() {
+    let mut bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    let name = bench
+        .cut_after(2, format(Some(1), Some(Format::Ext4)))
+        .await;
+    let records = bench.journal.records(name).expect("read");
+    // What was asked for has a number that this version doesn't know, or a record is of no kind that it knows.
+    let mut other = records.clone();
+    let asked = Change::Format {
+        number: Some(1),
+        format: Some(Format::Ext4),
+        name: String::new(),
+    }
+    .to_bytes();
+    let at = other[0]
+        .windows(asked.len())
+        .position(|bytes| bytes == asked)
+        .expect("there");
+    other[0][at + 4] = 4;
+    let unread = [records.clone(), vec![vec![99]]].concat();
+    let unknown = || Why::Journal("it has a change that this version doesn't know".to_owned());
+    for kept in [other, unread] {
+        bench.journal.erase(name).expect("erased");
+        for record in &kept {
+            bench.journal.add(name, record).expect("added");
+        }
+        let before = bench.image();
+        assert_eq!(
+            bench.changer.left_over().map(|left| left.len()),
+            Err(unknown())
+        );
+        assert_eq!(bench.changer.outcome(name).map(|_| ()), Err(unknown()));
+        // Asked for again, it isn't said to be not done, and nothing else is changed.
+        let target = bench.disk().await.target();
+        let again = bench
+            .changer
+            .begin(name, target, format(Some(1), Some(Format::Ext4)));
+        assert_eq!(
+            ended(&again.expect("asked")).await,
+            Outcome::NotKnown(unknown())
+        );
+        assert_eq!(
+            bench.make(make(35, 2, None)).await,
+            Outcome::NotDone(unknown())
+        );
+        assert!(bench.image() == before);
+    }
+    // The person can give it up. A record that comes after that says nothing.
+    bench.changer.forget(name).expect("forgotten");
+    bench.journal.add(name, &records[1]).expect("added");
+    assert_eq!(bench.changer.left_over().expect("read").len(), 0);
+}
