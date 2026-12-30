@@ -605,3 +605,77 @@ async fn a_range_that_is_no_longer_waited_for_makes_room_for_another() {
     assert!(first.is_err());
     assert_eq!(client.range(&target, 1).await, Ok((1, 2)));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_image_goes_on_though_its_change_is_no_longer_followed() {
+    let pair = Pair::new(40);
+    let joined = pair.join().await;
+    let target = joined.disk().await.target();
+    let image = Change::Image {
+        number: None,
+        length: None,
+        mark: Vec::new(),
+    };
+    let name = Name::new();
+    let mut changing = joined
+        .client
+        .make(name, &target, &image)
+        .await
+        .expect("asked");
+    assert_eq!(changing.next().await, Ok(Said::Wants { from: 0 }));
+    let mut feeding = changing.feed().await.expect("fed");
+    feeding
+        .give(&vec![1; 20 * MIB as usize])
+        .await
+        .expect("taken");
+    drop(changing);
+    // What would come of the drop has time to.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    feeding
+        .give(&vec![1; 20 * MIB as usize])
+        .await
+        .expect("taken");
+    feeding.end().await.expect("taken");
+    let mut again = joined.client.follow(name).await.expect("asked");
+    assert_eq!(again.outcome().await, Ok(DONE));
+    assert!(pair.image().iter().all(|&byte| byte == 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_image_that_waits_for_room_is_given_up_once_its_change_is_over() {
+    let pair = Pair::new(40);
+    pair.computer.disk("sdb", 40, "ata1/x");
+    pair.computer.put("sys/block/sdb/serial", "S2");
+    let joined = pair.join().await;
+    let client = &joined.client;
+    let disks = client
+        .list()
+        .await
+        .expect("asked")
+        .whole()
+        .await
+        .expect("listed");
+    let image = Change::Image {
+        number: None,
+        length: None,
+        mark: Vec::new(),
+    };
+    let mut both = Vec::new();
+    for disk in &disks {
+        let mut changing = client
+            .make(Name::new(), &disk.target(), &image)
+            .await
+            .expect("asked");
+        assert_eq!(changing.next().await, Ok(Said::Wants { from: 0 }));
+        both.push(changing);
+    }
+    let _feeding = both[0].feed().await.expect("fed");
+    let waiting = both[1].feed();
+    let stopped = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        client.stop(both[1].name()).await.expect("asked");
+    };
+    let (fed, ()) = tokio::join!(waiting, stopped);
+    assert_eq!(fed.map(|_| ()), Err(NotAnswered::Lost));
+    assert_eq!(both[1].outcome().await, Ok(Outcome::NotDone(Why::Stopped)));
+}

@@ -142,7 +142,8 @@ async fn write<S: Session>(
     loop {
         match changing.next().await? {
             Said::Wants { from } => {
-                let mut feeding = changing.feed().await?;
+                // It waits until there is room for it. If the change was over by then, what comes next says so.
+                let Ok(mut feeding) = changing.feed().await else { continue };
                 let mut at = from;
                 // Meanwhile the change says how far it is, and whether it has ended.
                 while let Some(bytes) = read_from(at).await {

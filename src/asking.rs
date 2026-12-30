@@ -246,9 +246,10 @@ impl Heard {
         self.untaken.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes in what is said, to its end.
-    async fn hear(&self, mut said: Awaited<change::Received>) {
+    /// Takes in what is said, to its end, and gives whether the change is over by then. It can go on without being followed.
+    async fn hear(&self, mut said: Awaited<change::Received>) -> bool {
         loop {
+            let mut is_followed = true;
             let over = match said.next().await {
                 Next::Received(change::Received::Far(it)) => {
                     self.untaken().far = Some((it.done, Some(it.of).filter(|&of| of > 0)));
@@ -259,13 +260,16 @@ impl Heard {
                     None
                 }
                 Next::Received(last) => Some(outcome(last)),
-                Next::End(end) => Some(Err(over(&end))),
+                Next::End(end) => {
+                    is_followed = false;
+                    Some(Err(over(&end)))
+                }
             };
-            let is_over = over.is_some();
+            let is_last = over.is_some();
             self.untaken().over = over;
             self.more.notify_one();
-            if is_over {
-                return;
+            if is_last {
+                return is_followed;
             }
         }
     }
@@ -290,6 +294,13 @@ fn outcome(last: change::Received) -> Result<Outcome, NotAnswered> {
         change::Received::NoChange => Err(NotAnswered::NoChange),
         // These aren't the last.
         change::Received::Far(_) | change::Received::Wants(_) => Err(NotAnswered::Fault),
+    }
+}
+
+/// Waits until a change is over. That isn't known of one that is no longer followed.
+async fn is_over(over: &mut watch::Receiver<bool>) {
+    if over.wait_for(|over| *over).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -451,8 +462,7 @@ impl<S: Session> Client<S> {
         let (is_over, over) = watch::channel(false);
         let hearing = heard.clone();
         tokio::spawn(async move {
-            hearing.hear(said).await;
-            is_over.send_replace(true);
+            is_over.send_replace(hearing.hear(said).await);
         });
         Ok(Changing {
             kinds,
@@ -594,18 +604,19 @@ impl<S: Session> Changing<S> {
     ///
     /// # Errors
     ///
-    /// It can't be begun.
+    /// It can't be begun, or the change was over before there was room. [`Changing::next`] says how it ended.
     pub async fn feed(&self) -> Result<Feeding, NotAnswered> {
         let (pieces, taken) = mpsc::channel(1);
         let asked = disks::Image {
             name: self.name.0,
             from: self.wanted,
         };
-        let said = self
-            .kinds
-            .image
-            .open_awaited_when_room(asked, Mutex::new(Some(taken)))
-            .await;
+        let mut over = self.over.clone();
+        let said = tokio::select! {
+            said = self.kinds.image.open_awaited_when_room(asked, Mutex::new(Some(taken))) => said,
+            // It can be over before there is room.
+            () = is_over(&mut over) => return Err(NotAnswered::Lost),
+        };
         let mut said = said.map_err(|refusal| refused(&refusal))?;
         let (enough, all) = oneshot::channel();
         let (kinds, id, ending) = (
@@ -613,10 +624,10 @@ impl<S: Session> Changing<S> {
             said.id(),
             Arc::new(AtomicBool::new(false)),
         );
-        let (mut over, all_given) = (self.over.clone(), ending.clone());
+        let all_given = ending.clone();
         tokio::spawn(async move {
-            let is_over = async {
-                let _ = over.wait_for(|over| *over).await;
+            let is_unwanted = async {
+                is_over(&mut over).await;
                 // The server answers once it was told that this was all.
                 if all_given.load(Ordering::SeqCst) {
                     std::future::pending::<()>().await;
@@ -625,7 +636,7 @@ impl<S: Session> Changing<S> {
             // Until it has ended, since dropping it would leave what comes of it unknown.
             let took = tokio::select! {
                 said = said.next() => matches!(said, Next::Received(image::Received::Enough)),
-                () = is_over => {
+                () = is_unwanted => {
                     // No one wants the rest, and another change can have its disk image given.
                     let _ = kinds.cancel(id, "");
                     let _ = said.next().await;
