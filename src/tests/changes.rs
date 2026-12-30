@@ -1728,6 +1728,8 @@ struct Claims {
     linux: Linux,
     claimed: Mutex<Vec<Option<u64>>>,
     is_taken: AtomicBool,
+    /// Something goes wrong that no one thought of.
+    panics: AtomicBool,
 }
 
 impl crate::server::Computer for Claims {
@@ -1744,6 +1746,10 @@ impl crate::server::Computer for Claims {
         self.linux.to_change(name)
     }
     fn claim(&self, _: &str, part: Option<u64>) -> io::Result<Box<dyn Send>> {
+        assert!(
+            !self.panics.load(Ordering::SeqCst),
+            "no one thought of this"
+        );
         if self.is_taken.load(Ordering::SeqCst) {
             return Err(io::ErrorKind::ResourceBusy.into());
         }
@@ -1762,6 +1768,7 @@ async fn what_a_change_touches_is_claimed_and_no_more() {
         linux: Linux::at(bench.computer.path()),
         claimed: Mutex::default(),
         is_taken: AtomicBool::new(false),
+        panics: AtomicBool::new(false),
     });
     let kept = bench.kept.path().to_owned();
     let watched = |bench: &mut Bench| {
@@ -1790,6 +1797,13 @@ async fn what_a_change_touches_is_claimed_and_no_more() {
         Outcome::NotDone(Why::InUse(Use::Held))
     );
     claims.is_taken.store(false, Ordering::SeqCst);
+    // A change ends even then, and the disk is free for another.
+    claims.panics.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        bench.make(format(Some(1))).await,
+        Outcome::NotKnown(_)
+    ));
+    claims.panics.store(false, Ordering::SeqCst);
 
     // So is it where one that was cut off is gone on with. A disk image over the whole disk begins where the disk does.
     let whole = Change::Image {
@@ -1860,4 +1874,27 @@ async fn a_disk_image_can_fill_the_disk() {
         .expect("taken");
     assert_eq!(ended(&work).await, DONE);
     assert!(bench.image() == image);
+}
+
+#[tokio::test]
+async fn what_is_mended_right_after_the_first_mebibyte_is_mended() {
+    let bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    let with = [
+        "-q",
+        "-t",
+        "ext4",
+        "-b",
+        "4096",
+        "-O",
+        "^metadata_csum,^uninit_bg",
+    ];
+    fill(&bench.disk, 2 * MIB, 30, "mke2fs", &with);
+    // A file there that has a kind but no name, and wasn't deleted.
+    write(&bench.disk, 3 * MIB, &0x81A4_u16.to_le_bytes());
+    let before = bench.image();
+    assert_eq!(bench.make(Change::Mend { number: 1 }).await, DONE);
+    let after = bench.image();
+    let there = 3 * MIB as usize..3 * MIB as usize + 4096;
+    assert!(before[there.clone()] != after[there]);
 }

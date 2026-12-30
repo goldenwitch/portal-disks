@@ -179,8 +179,8 @@ application that asked for it has had the outcome. No change is made without one
 - **Done.** The outcome can say that Windows has to start once before the size can be changed again, or that the
   server has to restart before its system sees the parts as they are now.
 - **Not done:** the disk has what it had, and the outcome says why.
-- **Not known:** the journal can't be read. The change can have been begun before, so the application asks again once
-  the journal is there.
+- **Not known:** the journal can't be read, or the server itself failed at the change. The change can have been begun
+  before, so the application asks again once the journal is there.
 - **Cut off:** something stopped the change after it had begun to erase, or once the journal had the blocks for its
   last step. The outcome says how far it had come, and what stopped it. An error of the disk is told apart from every
   other.

@@ -116,7 +116,8 @@ fn a_new_part(start: u64, length: u64) -> Change {
 - **Places and lengths** are in bytes. A part starts at a whole MiB, and its length is rounded down to one.
 - **`NotDone(Unclosed)`** is for an ext4 filesystem that wasn't closed properly. Once the person agrees, the
   application asks for `Change::Mend`, and then for the resize again.
-- **`NotKnown`** says that the journal can't be read. The application asks again by the same name once it can.
+- **`NotKnown`** says that the journal can't be read, or that the server itself failed. The application asks again by
+  the same name once it can.
 - **An outcome stays in the journal** until the application forgets it. Until then `follow` gives it again.
 - **Dropping a `Changing` doesn't stop the change.** `stop` does, unless it is in its last step.
 

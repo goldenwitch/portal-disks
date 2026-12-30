@@ -387,13 +387,18 @@ impl Changer {
         if is_new {
             let (changer, own) = (self.clone(), work.clone());
             std::thread::spawn(move || {
-                changer.settle(name, &own, changer.make(name, &own));
+                changer.settle(name, &own, || changer.make(name, &own));
             });
         }
         work
     }
 
-    fn settle(&self, name: Name, work: &Work, outcome: Outcome) {
+    /// Has a change go its way, and says what came of it. It ends even if this goes wrong in a way that no one thought of, and the
+    /// journal has how far it came.
+    fn settle(&self, name: Name, work: &Work, goes: impl FnOnce() -> Outcome) {
+        let went = std::panic::catch_unwind(std::panic::AssertUnwindSafe(goes));
+        let outcome = went
+            .unwrap_or_else(|_| Outcome::NotKnown(Why::Tool("the server failed at it".to_owned())));
         if matches!(outcome, Outcome::NotKnown(_)) {
             // It is looked for again when it is asked for again.
             self.works().remove(&name);
@@ -438,17 +443,15 @@ impl Changer {
         }
         let (changer, own) = (self.clone(), work.clone());
         std::thread::spawn(move || {
-            // It is read again now that no one else goes on with it: it can have been over meanwhile.
-            let went = match changer.state(name) {
-                Ok(Some(state)) => changer.resume(name, &own, state, way),
-                Ok(None) => Err(Why::Stopped),
-                Err(why) => Err(why),
-            };
-            changer.settle(
-                name,
-                &own,
-                went.unwrap_or_else(|why| changer.left(name, &own, why)),
-            );
+            changer.settle(name, &own, || {
+                // It is read again now that no one else goes on with it: it can have been over meanwhile.
+                let went = match changer.state(name) {
+                    Ok(Some(state)) => changer.resume(name, &own, state, way),
+                    Ok(None) => Err(Why::Stopped),
+                    Err(why) => Err(why),
+                };
+                went.unwrap_or_else(|why| changer.left(name, &own, why))
+            });
         });
         Ok(work)
     }

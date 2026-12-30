@@ -432,7 +432,8 @@ pub enum Outcome {
     },
     /// The disk has what it had.
     NotDone(Why),
-    /// The journal can't be read, and why. The change can have been begun before, so it is asked for again once there is a journal.
+    /// The journal can't be read, or the server failed at the change, and why. It can have been begun, so it is asked for again by the same
+    /// name once there is a journal.
     NotKnown(Why),
     /// It has to be finished, reversed or forgotten.
     CutOff(CutOff),

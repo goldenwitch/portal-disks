@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 
 # About how many a shard has, and the most shards.
 each=40
-most=12
+most=20
 
 changes=()
 if [[ -n ${BASE-} ]]; then
