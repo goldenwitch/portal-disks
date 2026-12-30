@@ -3087,6 +3087,7 @@ async fn a_disk_that_is_slow_to_look_at_is_waited_for_as_well() {
     let bench = Bench::new(40);
     let (_, work, _feed) = bench.start(make(2, 10, None)).await;
     assert_eq!(ended(&work).await, DONE);
+    let began = std::time::Instant::now();
     let tries = AtomicUsize::new(0);
     let went = bench.changer.unless_passing(&work, || {
         if tries.fetch_add(1, Ordering::SeqCst) > 0 {
@@ -3096,4 +3097,6 @@ async fn a_disk_that_is_slow_to_look_at_is_waited_for_as_well() {
         Err(Why::InUse(Use::Held))
     });
     assert_eq!((went, tries.into_inner()), (Ok(()), 2));
+    // No one has it by then, so it isn't waited for any longer.
+    assert!(began.elapsed() < std::time::Duration::from_millis(3500));
 }
