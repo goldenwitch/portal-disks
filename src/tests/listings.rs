@@ -73,6 +73,9 @@ impl Computer for Made {
         Err(io::Error::other("it is only looked at"))
     }
 
+    fn has(&self, _: &str, _: &std::path::Path) -> bool {
+        false
+    }
     fn claim(&self, _: &str, _: Option<u64>) -> io::Result<Box<dyn Send>> {
         Err(io::Error::other("it is only looked at"))
     }
@@ -657,15 +660,13 @@ async fn a_listing_that_is_dropped_makes_room_for_another() {
         listing: |_, _| stock::once(std::future::pending::<list::Listing>()),
     }));
     let (client, _serving, _) = joined(bindings).await;
-    let mut held = Vec::new();
-    for _ in 0..4 {
-        held.push(within(client.list()).await.expect("asked"));
-    }
+    let mut held = within(client.list()).await.expect("asked");
     for _ in 0..8 {
         idle().await;
-        held.remove(0);
-        held.push(within(client.list()).await.expect("asked"));
+        drop(held);
+        held = within(client.list()).await.expect("asked");
     }
+    drop(held);
 }
 
 #[test]

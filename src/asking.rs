@@ -4,11 +4,11 @@
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use contracts_behaviors::typed::{Answer, Awaited, End, Given, Next, Source};
 use contracts_behaviors::{ConversationId, Failed, Refusal, Session};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::change::{Change, CutOff, Outcome, Target, Why};
 use crate::client::{Client, ClientKinds, shown};
@@ -162,7 +162,7 @@ impl Source<image::Sending> for Pieces {
 pub enum NotAnswered {
     /// The server says why.
     Refused(Why),
-    /// The server knows no change by that name.
+    /// The server knows no change by that name, or none that it is at work on.
     NoChange,
     /// The session ended. A change can be going on. The application asks for it by its name in the next session.
     Lost,
@@ -201,6 +201,15 @@ fn why(code: u64, text: &str, at: u64) -> Result<Why, NotAnswered> {
     Why::of(code, shown(text), at).ok_or(NotAnswered::Fault)
 }
 
+/// A conversation that is cancelled as this is dropped. It is refused where it has ended, which is as well.
+struct Asked<'a, S: Session>(&'a ClientKinds<S>, ConversationId);
+
+impl<S: Session> Drop for Asked<'_, S> {
+    fn drop(&mut self) {
+        let _ = self.0.cancel(self.1, "");
+    }
+}
+
 /// What a change says as it goes on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Said {
@@ -217,21 +226,106 @@ pub enum Said {
     Over(Outcome),
 }
 
+/// What a change said that the application hasn't taken yet. It is taken in as it comes, so that one that is over makes room for another
+/// whether or not anyone looks. Of how far it is, only the last word counts.
+#[derive(Default)]
+struct Heard {
+    untaken: Mutex<Untaken>,
+    more: Notify,
+}
+
+#[derive(Default)]
+struct Untaken {
+    wants: Option<u64>,
+    far: Option<(u64, Option<u64>)>,
+    over: Option<Result<Outcome, NotAnswered>>,
+}
+
+impl Heard {
+    fn untaken(&self) -> MutexGuard<'_, Untaken> {
+        self.untaken.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes in what is said, to its end, and gives whether the change is over by then. It can go on without being followed.
+    async fn hear(&self, mut said: Awaited<change::Received>) -> bool {
+        loop {
+            let mut is_followed = true;
+            let over = match said.next().await {
+                Next::Received(change::Received::Far(it)) => {
+                    self.untaken().far = Some((it.done, Some(it.of).filter(|&of| of > 0)));
+                    None
+                }
+                Next::Received(change::Received::Wants(it)) => {
+                    self.untaken().wants = Some(it.from);
+                    None
+                }
+                Next::Received(last) => Some(outcome(last)),
+                Next::End(end) => {
+                    is_followed = false;
+                    Some(Err(over(&end)))
+                }
+            };
+            let is_last = over.is_some();
+            self.untaken().over = over;
+            self.more.notify_one();
+            if is_last {
+                return is_followed;
+            }
+        }
+    }
+}
+
+fn outcome(last: change::Received) -> Result<Outcome, NotAnswered> {
+    match last {
+        change::Received::Done(it) => Ok(Outcome::Done {
+            windows_checks: it.windows_checks,
+            restart: it.restart,
+        }),
+        change::Received::NotKnown(it) => why(it.why, &it.text, it.at).map(Outcome::NotKnown),
+        change::Received::NotDone(it) => why(it.why, &it.text, it.at).map(Outcome::NotDone),
+        change::Received::CutOff(it) => why(it.why, &it.text, it.at).map(|why| {
+            Outcome::CutOff(CutOff {
+                why,
+                reversible: it.reversible,
+                written: it.written,
+                most: it.most,
+            })
+        }),
+        change::Received::NoChange => Err(NotAnswered::NoChange),
+        // These aren't the last.
+        change::Received::Far(_) | change::Received::Wants(_) => Err(NotAnswered::Fault),
+    }
+}
+
+/// Waits until a change is over. That isn't known of one that is no longer followed.
+async fn is_over(over: &mut watch::Receiver<bool>) {
+    if over.wait_for(|over| *over).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// A change that the server is at work on. Dropping this doesn't stop it.
 pub struct Changing<S: Session> {
     kinds: ClientKinds<S>,
     name: Name,
-    said: Awaited<change::Received>,
-    id: ConversationId,
-    over: Arc<AtomicBool>,
+    heard: Arc<Heard>,
+    following: Arc<dyn Followed>,
+    over: watch::Receiver<bool>,
     /// Where the disk image was wanted from.
     wanted: u64,
 }
 
-impl<S: Session> Drop for Changing<S> {
+/// The conversation in which a change is followed, which ends once no one follows it.
+trait Followed: Send + Sync {}
+
+impl<S: Session> Followed for Following<S> {}
+
+struct Following<S: Session>(ClientKinds<S>, ConversationId);
+
+impl<S: Session> Drop for Following<S> {
     fn drop(&mut self) {
         // It is refused where the conversation has ended, which is as well.
-        let _ = self.kinds.cancel(self.id, "");
+        let _ = self.0.cancel(self.1, "");
     }
 }
 
@@ -265,7 +359,10 @@ impl<S: Session> Client<S> {
             number,
         };
         let said = self.kinds().range.open_awaited_when_room(asked, ()).await;
-        match said.map_err(|refusal| refused(&refusal))?.next().await {
+        let mut said = said.map_err(|refusal| refused(&refusal))?;
+        // If this is dropped as it waits, another can be asked for at once.
+        let _asked = Asked(self.kinds(), said.id());
+        match said.next().await {
             Next::Received(range::Received::Between(it)) => Ok((it.least, it.most)),
             Next::Received(range::Received::NoRange(it)) => {
                 Err(NotAnswered::Refused(why(it.why, &it.text, it.at)?))
@@ -368,13 +465,18 @@ impl<S: Session> Client<S> {
     ) -> Result<Changing<S>, NotAnswered> {
         let said = self.kinds().change.open_awaited_when_room(asked, ()).await;
         let said = said.map_err(|refusal| refused(&refusal))?;
-        let (kinds, id) = (self.kinds().clone(), said.id());
+        let (kinds, id, heard) = (self.kinds().clone(), said.id(), Arc::<Heard>::default());
+        let (is_over, over) = watch::channel(false);
+        let hearing = heard.clone();
+        tokio::spawn(async move {
+            is_over.send_replace(hearing.hear(said).await);
+        });
         Ok(Changing {
+            following: Arc::new(Following(kinds.clone(), id)),
             kinds,
             name,
-            said,
-            id,
-            over: Arc::default(),
+            heard,
+            over,
             wanted: 0,
         })
     }
@@ -383,9 +485,12 @@ impl<S: Session> Client<S> {
     ///
     /// # Errors
     ///
-    /// The server is at work on none by that name.
+    /// The server is at work on none by that name, which [`NotAnswered::NoChange`] says.
     pub async fn stop(&self, name: Name) -> Result<(), NotAnswered> {
-        self.settle(disks::Stop { name: name.0 }).await
+        match self.settle(disks::Stop { name: name.0 }).await {
+            Err(NotAnswered::Refused(Why::NoPart)) => Err(NotAnswered::NoChange),
+            went => went,
+        }
     }
 
     /// Has the journal erase its record of a change that is over, once the application needs its outcome no more, or of one that was cut
@@ -474,42 +579,22 @@ impl<S: Session> Changing<S> {
     ///
     /// Why no more is said. The change can be going on.
     pub async fn next(&mut self) -> Result<Said, NotAnswered> {
-        let said = match self.said.next().await {
-            Next::Received(said) => said,
-            Next::End(end) => {
-                self.over.store(true, Ordering::Relaxed);
-                return Err(over(&end));
+        loop {
+            {
+                let mut untaken = self.heard.untaken();
+                if let Some(from) = untaken.wants.take() {
+                    self.wanted = from;
+                    return Ok(Said::Wants { from });
+                }
+                if let Some((done, of)) = untaken.far.take() {
+                    return Ok(Said::Far { done, of });
+                }
+                if let Some(over) = &untaken.over {
+                    return over.clone().map(Said::Over);
+                }
             }
-        };
-        let outcome = match said {
-            change::Received::Far(it) => {
-                return Ok(Said::Far {
-                    done: it.done,
-                    of: Some(it.of).filter(|&of| of > 0),
-                });
-            }
-            change::Received::Wants(it) => {
-                self.wanted = it.from;
-                return Ok(Said::Wants { from: it.from });
-            }
-            change::Received::Done(it) => Ok(Outcome::Done {
-                windows_checks: it.windows_checks,
-                restart: it.restart,
-            }),
-            change::Received::NotKnown(it) => why(it.why, &it.text, it.at).map(Outcome::NotKnown),
-            change::Received::NotDone(it) => why(it.why, &it.text, it.at).map(Outcome::NotDone),
-            change::Received::CutOff(it) => why(it.why, &it.text, it.at).map(|why| {
-                Outcome::CutOff(CutOff {
-                    why,
-                    reversible: it.reversible,
-                    written: it.written,
-                    most: it.most,
-                })
-            }),
-            change::Received::NoChange => Err(NotAnswered::NoChange),
-        };
-        self.over.store(true, Ordering::Relaxed);
-        outcome.map(Said::Over)
+            self.heard.more.notified().await;
+        }
     }
 
     /// Waits for the outcome, and passes over all else. That is not for a disk image, which has to be given before there is one.
@@ -529,29 +614,53 @@ impl<S: Session> Changing<S> {
     ///
     /// # Errors
     ///
-    /// It can't be begun.
+    /// It can't be begun, or the change was over before there was room. [`Changing::next`] says how it ended.
     pub async fn feed(&self) -> Result<Feeding, NotAnswered> {
         let (pieces, taken) = mpsc::channel(1);
         let asked = disks::Image {
             name: self.name.0,
             from: self.wanted,
         };
-        let said = self
-            .kinds
-            .image
-            .open_awaited_when_room(asked, Mutex::new(Some(taken)))
-            .await;
+        let mut over = self.over.clone();
+        let said = tokio::select! {
+            said = self.kinds.image.open_awaited_when_room(asked, Mutex::new(Some(taken))) => said,
+            // It can be over before there is room.
+            () = is_over(&mut over) => return Err(NotAnswered::Lost),
+        };
         let mut said = said.map_err(|refusal| refused(&refusal))?;
         let (enough, all) = oneshot::channel();
+        let (kinds, id, ending) = (
+            self.kinds.clone(),
+            said.id(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let all_given = ending.clone();
         tokio::spawn(async move {
+            let is_unwanted = async {
+                is_over(&mut over).await;
+                // The server answers once it was told that this was all.
+                if all_given.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+            };
             // Until it has ended, since dropping it would leave what comes of it unknown.
-            let took = matches!(said.next().await, Next::Received(image::Received::Enough));
+            let took = tokio::select! {
+                said = said.next() => matches!(said, Next::Received(image::Received::Enough)),
+                () = is_unwanted => {
+                    // No one wants the rest, and another change can have its disk image given.
+                    let _ = kinds.cancel(id, "");
+                    let _ = said.next().await;
+                    false
+                }
+            };
             let _ = enough.send(took);
         });
         Ok(Feeding {
             pieces,
             all,
+            ending,
             over: self.over.clone(),
+            _following: self.following.clone(),
         })
     }
 }
@@ -560,7 +669,11 @@ impl<S: Session> Changing<S> {
 pub struct Feeding {
     pieces: mpsc::Sender<image::Sending>,
     all: oneshot::Receiver<bool>,
-    over: Arc<AtomicBool>,
+    /// Whether it was said that this was all.
+    ending: Arc<AtomicBool>,
+    over: watch::Receiver<bool>,
+    /// The change is followed for as long as its disk image is given, to know when it is over.
+    _following: Arc<dyn Followed>,
 }
 
 impl Feeding {
@@ -571,7 +684,7 @@ impl Feeding {
     /// The server takes no more. The change says why.
     pub async fn give(&mut self, bytes: &[u8]) -> Result<(), NotAnswered> {
         for piece in bytes.chunks(PIECE) {
-            if self.over.load(Ordering::Relaxed) {
+            if *self.over.borrow() {
                 return Err(NotAnswered::Lost);
             }
             let piece = disks::Bytes {
@@ -592,6 +705,7 @@ impl Feeding {
     ///
     /// The server takes no more. The change says why.
     pub async fn end(self) -> Result<(), NotAnswered> {
+        self.ending.store(true, Ordering::SeqCst);
         let sent = self.pieces.send(image::Sending::All).await;
         sent.map_err(|_| NotAnswered::Lost)?;
         if self.all.await == Ok(true) {

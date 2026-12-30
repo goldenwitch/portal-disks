@@ -14,7 +14,7 @@ vocabulary](vocabulary.md).
 ## The two computers
 
 - The **server** is the computer that has the disks. It runs Linux, and the library needs root there. On another
-  system, the library says to whoever asks that it needs Linux.
+  system, the library says to whoever asks for the disks that it needs Linux.
 - The **client** is the computer that the person is at. It runs Linux or Windows.
 - Several clients can have a session with one server. They see the same disks and the same changes.
 
@@ -49,7 +49,7 @@ The client asks for one **change** at a time to a disk. It is one of these:
 | Delete a part | Makes its space free. | What is on the part |
 | Resize a part | Moves the part's end, and fits the filesystem on it to that size. | Nothing |
 | Format a part | Puts an empty filesystem on it. | What is on the part |
-| Format a disk | Gives it an empty table. | Everything on the disk |
+| Format a disk | Gives it an empty table. | Everything on the disk, for its systems. It isn't wiped. |
 | Write a disk image | Writes it to a part or a whole disk, and checks it. | What is on the part, or everything on the disk |
 | Mend a filesystem | Brings an ext4 filesystem that wasn't closed properly in order, as Linux does at a start. | Nothing |
 | Discard a sleep | Discards the memory that a sleeping system left on a part. | Unsaved work in that system, and possibly files that were saved shortly before it went to sleep |
@@ -57,6 +57,8 @@ The client asks for one **change** at a time to a disk. It is one of these:
 - The library knows from the listing what a change erases, so the client's application can say it before it asks for
   the change.
 - NTFS and ext4 filesystems can be resized, and those and FAT be made.
+- Nothing is wiped. What a change erases is no longer found by a system, but most of it stays on the disk until
+  something else is written there, and a tool can recover it.
 - Tables are GPT. A disk with an MBR table is listed with its parts. A part of it can be formatted or have a disk
   image written to it, and its table can only be replaced, by formatting the disk or writing a disk image to it.
 - A part keeps its number and the identifiers that the table has for it when it is resized or formatted, and when
@@ -87,12 +89,15 @@ The server checks these before it begins, and says which it was:
   part that a system sleeps on, or the whole disk.
 - **What is on the part doesn't allow a resize:** Windows has to check it first, it is damaged, or it is a kind that
   can't be resized. The server itself looks for a sleeping Windows and for an NTFS filesystem that wasn't closed
-  properly, since `ntfsresize` would resize both.
+  properly, since `ntfsresize` would resize both. An ext4 filesystem with a name that isn't text can't be resized, as
+  the server reads what its tools say of it.
 - **The table doesn't allow it:** it is MBR, and the change is to the table. Or it was made for sectors of another
   size than the disk has, as when a disk was moved out of a USB case, and the disk can then be changed only as a
   whole.
 - **The table is laid out in another way** than the server writes one, so that something would be lost: its entries
   are elsewhere, the first sector has a second table, or a part is where the table's second half goes.
+- **The part lies over the table or over another part,** as in the image of a hybrid installation disk. What is
+  written to it would be written over those too. The disk can be erased as a whole.
 - **There isn't room,** or the disk can't be written to.
 - **Another change to that disk is under way or cut off,** or there is no [journal](#the-journal).
 
@@ -186,11 +191,12 @@ application that asked for it has had the outcome. No change is made without one
   last step. The outcome says how far it had come, and what stopped it. An error of the disk is told apart from every
   other.
 
-The journal erases its record once the application has had an outcome of *done* or *not done*. One that was cut off
-stays, until it is:
+The application has the journal erase its record once it has had an outcome of *done* or *not done*. One that was cut
+off stays, until it is:
 
 - **finished:** the last step is done again, the part is formatted again, or the disk image goes on
-- **reversed,** if it was one that is prepared first: the server puts back what was in those blocks
+- **reversed,** if it was one that is prepared first: the server puts back what was in those blocks, unless [the
+  change turns out to be done](changes.md#prepared-first)
 - **forgotten:** the record is erased, and the disk stays as it is. If it has a note, that part or disk can then only
   be erased.
 

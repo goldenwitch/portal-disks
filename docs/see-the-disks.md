@@ -94,7 +94,7 @@ fn called(holds: &Holds) -> String {
 - **`next` gives each disk as soon as the server has read it,** in no order. The server reads them all at once, so one
   that is slow holds up no other. `whole` waits for all of them, and gives them in the order of their names.
 - **A listing isn't kept up to date.** The application asks again to see what has changed.
-- **Four listings can go on at once** in one session. The next waits until one of those has ended or is dropped.
+- **One listing goes on at a time** in one session. The next waits until that one has ended or is dropped.
 
 ## What is listed
 

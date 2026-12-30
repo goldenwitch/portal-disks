@@ -20,7 +20,8 @@ pub enum Change {
     Delete { number: u64 },
     /// Moves a part's end, and fits its filesystem to it.
     Resize { number: u64, length: u64 },
-    /// Puts an empty filesystem on a part, or on the whole disk an empty table.
+    /// Puts an empty filesystem on a part, or empties it if `format` is none. Without a number, it gives the whole disk an empty table, and
+    /// `format` has to be none.
     Format {
         number: Option<u64>,
         format: Option<Format>,
@@ -53,6 +54,13 @@ pub struct Target {
     pub(crate) serial: String,
     pub(crate) length: u64,
     pub(crate) etag: Etag,
+}
+
+impl Target {
+    /// Whether they are the same disk, however it was changed in between.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        (&self.model, &self.serial, self.length) == (&other.model, &other.serial, other.length)
+    }
 }
 
 impl Disk {
@@ -152,6 +160,16 @@ impl Disk {
             change,
             Change::Format { number: None, .. } | Change::Image { number: None, .. }
         );
+        if matches!(
+            change,
+            Change::Format {
+                number: None,
+                format: Some(_),
+                ..
+            }
+        ) {
+            return Err(Why::OnlyPart);
+        }
         if whole {
             // Every part has to be free too.
             let mut uses = self
@@ -198,6 +216,10 @@ impl Disk {
             return Err(Why::Protected(why.clone()));
         }
         self.is_free(part.start, part.length)?;
+        // What is written to one part would be written over another too, or over the table.
+        if part.start < self.sector || self.overlapping(part.start, part.length).count() > 1 {
+            return Err(Why::OddTable);
+        }
         if sleeper.is_some_and(|sleeper| sleeper != number) {
             return Err(Why::Asleep);
         }
@@ -241,12 +263,17 @@ impl Disk {
 
     /// Whether nothing uses a part that has any of these bytes. In some tables, one part lies in another.
     pub(crate) fn is_free(&self, start: u64, length: u64) -> Result<(), Why> {
-        let end = start.saturating_add(length);
-        let mut there = self
-            .parts()
-            .filter(|part| part.start < end && start < part.start.saturating_add(part.length));
-        let used = there.find_map(|part| part.uses.first());
+        let used = self
+            .overlapping(start, length)
+            .find_map(|part| part.uses.first());
         used.map_or(Ok(()), |by| Err(Why::InUse(by.clone())))
+    }
+
+    /// The parts that have any of these bytes.
+    fn overlapping(&self, start: u64, length: u64) -> impl Iterator<Item = &Part> {
+        let end = start.saturating_add(length);
+        self.parts()
+            .filter(move |part| part.start < end && start < part.start.saturating_add(part.length))
     }
 
     fn fits(&self, change: &Change, room: u64) -> Result<(), Why> {
@@ -307,7 +334,7 @@ pub enum Why {
     Unclosed,
     /// It isn't an ext filesystem.
     NotMendable,
-    /// The table isn't laid out as the library writes one, and something would be lost.
+    /// The table isn't laid out as the library writes one, or the part lies over another or over the table, and something would be lost.
     OddTable,
     /// A name or a mark is too long.
     TooLong,
@@ -355,8 +382,12 @@ pub enum Why {
     Missized,
     /// The server doesn't have this tool.
     Missing(String),
-    /// The filesystem is damaged, its tool failed, or the server can't tell which disks it has, and what was said of it.
+    /// The filesystem is damaged, or its tool failed, and what it said.
     Tool(String),
+    /// The server can't tell which disks it has, and why.
+    Unlisted(String),
+    /// Only a part can have a filesystem put on it. A disk that is formatted has an empty table.
+    OnlyPart,
 }
 
 impl fmt::Display for Why {
@@ -414,6 +445,10 @@ impl fmt::Display for Why {
             Self::Missized => f.write_str("the disk image is divided for sectors of another size"),
             Self::Missing(tool) => write!(f, "the other computer has no {tool}"),
             Self::Tool(said) => f.write_str(said),
+            Self::OnlyPart => f.write_str("only a part can have a filesystem put on it"),
+            Self::Unlisted(why) => {
+                write!(f, "the other computer can't tell which disks it has: {why}")
+            }
         }
     }
 }
@@ -505,6 +540,10 @@ impl Change {
 
     /// Checks that a name or a mark in it isn't too long.
     pub(crate) fn is_short(&self) -> Result<(), Why> {
+        // The table has room for so much of a part's name.
+        if matches!(self, Self::Make { name, .. } if name.encode_utf16().count() > 36) {
+            return Err(Why::TooLong);
+        }
         let length = match self {
             Self::Make { name, .. } | Self::Format { name, .. } => name.len(),
             Self::Image { mark, .. } => mark.len(),
@@ -696,6 +735,8 @@ impl Why {
             Self::Unclosed => plain(32),
             Self::NotMendable => plain(33),
             Self::OddTable => plain(34),
+            Self::Unlisted(why) => (35, why.clone(), 0),
+            Self::OnlyPart => plain(36),
         }
     }
 
@@ -735,6 +776,8 @@ impl Why {
             32 => Self::Unclosed,
             33 => Self::NotMendable,
             34 => Self::OddTable,
+            35 => Self::Unlisted(text),
+            36 => Self::OnlyPart,
             _ => return None,
         })
     }

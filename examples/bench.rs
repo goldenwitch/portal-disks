@@ -2,6 +2,8 @@
 //! Sees and changes the disks of this computer, by commands. Both sides are in this one program, over a session in memory, so
 //! it is a small application to read, and what `bench/linux.py` runs in a virtual machine.
 //!
+//! It changes the real disks of the computer that it runs on, and asks nothing before it does. Run it in a virtual machine.
+//!
 //! Usage, as root: `bench <journal's folder> <command>`, where a place or a length is in MiB:
 //!   list
 //!   make <serial> <start> <length> <ntfs|ext4|fat|none>
@@ -35,6 +37,9 @@ mod on_linux {
     struct Told(FolderJournal);
 
     impl Journal for Told {
+        fn folder(&self) -> Option<std::path::PathBuf> {
+            self.0.folder()
+        }
         fn changes(&self) -> io::Result<Vec<Name>> {
             self.0.changes()
         }
@@ -301,5 +306,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("Only Linux has a server.");
+    eprintln!("This changes the disks of a computer with Linux only.");
 }

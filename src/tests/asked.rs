@@ -89,7 +89,7 @@ fn image(number: Option<u64>, length: u64) -> Change {
 fn format(number: Option<u64>, name: &str) -> Change {
     Change::Format {
         number,
-        format: Some(Format::Ext4),
+        format: number.map(|_| Format::Ext4),
         name: name.to_owned(),
     }
 }
@@ -335,6 +335,7 @@ fn a_disk_is_known_again_by_its_model_serial_and_size() {
         let mut disk = divided(Table::Mbr);
         disk.etag = Etag([1; 32]);
         to(&mut disk);
+        assert_eq!(disk.target().is_same(&target), disk.is(&target));
         disk.is(&target)
     };
     assert_eq!(
@@ -397,7 +398,13 @@ fn each_why_goes_over_as_it_is_and_is_in_words_of_its_own() {
         Why::NotReversible,
         Why::TooLong,
     ]);
-    whys.extend([Why::Unclosed, Why::NotMendable, Why::OddTable]);
+    whys.extend([
+        Why::Unclosed,
+        Why::NotMendable,
+        Why::OddTable,
+        Why::Unlisted(said()),
+        Why::OnlyPart,
+    ]);
     let mut words: Vec<_> = whys.iter().map(ToString::to_string).collect();
     #[cfg(target_os = "linux")]
     for why in &whys {

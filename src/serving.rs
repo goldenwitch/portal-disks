@@ -31,7 +31,7 @@ pub(crate) struct Kinds {
     pub(crate) erase: erase::Server<()>,
     pub(crate) image: image::Server<Taking>,
     pub(crate) keep: keep::Server<Arc<[u8]>>,
-    pub(crate) range: range::Server<()>,
+    pub(crate) range: range::Server<Ranging>,
     pub(crate) recall: recall::Server<()>,
     pub(crate) settle: settle::Server<()>,
     pub(crate) which: which::Server<()>,
@@ -44,7 +44,7 @@ fn why(why: &Why) -> (u64, String, u64) {
 
 pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
     let (changing, telling, taking) = (changer.clone(), changer.clone(), changer.clone());
-    let (ranging, settling) = (changer.clone(), changer.clone());
+    let (ranger, settling) = (changer.clone(), changer.clone());
     Kinds {
         change: change::Server::new(change::ServerSources {
             context: |_| (),
@@ -105,14 +105,19 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
             },
         }),
         range: range::Server::new(range::ServerSources {
-            context: |_| (),
-            ranging: move |_, asked: disks::Range| {
-                let changer = ranging.clone();
+            context: |asked: &disks::Range| {
+                let resize = Change::Resize {
+                    number: asked.number,
+                    length: 0,
+                };
+                let target = Target::from_bytes(&asked.target);
+                Ranging(target.map(|target| Arc::new(Work::new(target, resize))))
+            },
+            ranging: move |ranging: Arc<Ranging>, _| {
+                let changer = ranger.clone();
                 Later::of(move || {
-                    let target = Target::from_bytes(&asked.target);
-                    let went = target
-                        .ok_or(Why::Changed)
-                        .and_then(|target| changer.range(&target, asked.number));
+                    let went = ranging.0.as_ref().ok_or(Why::Changed);
+                    let went = went.and_then(|work| changer.range(work));
                     vec![match went {
                         Ok((least, most)) => disks::Between { least, most }.into(),
                         Err(not) => {
@@ -122,6 +127,12 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
                     }]
                 })
             },
+        })
+        // No one waits for it any more, and it has the part for itself.
+        .on_end(|ranging, _| async move {
+            if let Some(work) = &ranging.0 {
+                work.stop();
+            }
         }),
         recall: recall::Server::new(),
         settle: settle::Server::new(settle::ServerSources {
@@ -132,6 +143,7 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
                     let went = match from {
                         settle::SettlingFrom::Stop(asked) => changer
                             .work(Name(asked.name))
+                            .filter(|work| work.outcome.borrow().is_none())
                             .map(|work| work.stop())
                             .ok_or(Why::NoPart),
                         settle::SettlingFrom::Forget(asked) => changer.forget(Name(asked.name)),
@@ -149,6 +161,9 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
         which: which::Server::new(),
     }
 }
+
+/// A range that is worked out, as for a resize; none if it is of no disk.
+pub struct Ranging(pub(crate) Option<Arc<Work>>);
 
 /// Takes in a disk image, for a change that wants it.
 pub struct Taking {

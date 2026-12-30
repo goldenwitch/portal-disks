@@ -22,7 +22,7 @@ use crate::server::{Computer, listed, words};
 use crate::serving::channel;
 use crate::tools::Refused;
 use crate::view::{BLOCK, Failed, InUse, View};
-use crate::{Format, holds};
+use crate::{Format, holds, table};
 
 const MIB: u64 = 1 << 20;
 
@@ -49,6 +49,8 @@ pub(crate) struct Work {
     /// Whether a disk image that is gone on with is given from its start, to see that it is the same.
     checks: bool,
     stop: AtomicBool,
+    /// Whether a journal can have anything of it.
+    begun: AtomicBool,
     /// How many bytes are done, and of how many, as far as that is known.
     done: AtomicU64,
     of: AtomicU64,
@@ -67,7 +69,7 @@ pub(crate) struct Work {
 }
 
 impl Work {
-    fn new(target: Target, change: Change) -> Self {
+    pub(crate) fn new(target: Target, change: Change) -> Self {
         let (feed, fed) = channel();
         Self {
             feed,
@@ -78,6 +80,7 @@ impl Work {
             change,
             checks: false,
             stop: AtomicBool::new(false),
+            begun: AtomicBool::new(false),
             done: AtomicU64::new(0),
             of: AtomicU64::new(0),
             most: AtomicU64::new(0),
@@ -143,6 +146,8 @@ pub(crate) struct Changer {
     settling: Mutex<()>,
     /// Nothing new is begun once the computer is to restart.
     closing: AtomicBool,
+    /// The ranges that are worked out now, each of which has its part for itself.
+    ranges: Mutex<Vec<Arc<Work>>>,
 }
 
 /// How a change that went no further is left.
@@ -340,6 +345,7 @@ impl Changer {
             works: Mutex::default(),
             settling: Mutex::default(),
             closing: AtomicBool::new(false),
+            ranges: Mutex::default(),
         }
     }
 
@@ -437,6 +443,7 @@ impl Changer {
         let (target, change) = of_asked(&state.asked()).ok_or(Why::Changed)?;
         let work = Arc::new(Work {
             checks,
+            begun: AtomicBool::new(true),
             ..Work::new(target, change)
         });
         {
@@ -533,8 +540,8 @@ impl Changer {
         let cut = |reversible, far: Far| {
             let why = stopped.clone().unwrap_or(Why::Stopped);
             Outcome::CutOff(CutOff {
+                reversible: reversible && why != Why::NotReversible,
                 why,
-                reversible,
                 written: far.safe,
                 most: far.most,
             })
@@ -591,7 +598,12 @@ impl Changer {
                     if let Some(journal) = self.journal() {
                         let _ = tell(&*journal, name, &Record::Stopped(said_why(&why)));
                     }
-                    return Outcome::CutOff(CutOff { why, ..cut });
+                    let reversible = cut.reversible && why != Why::NotReversible;
+                    return Outcome::CutOff(CutOff {
+                        why,
+                        reversible,
+                        ..cut
+                    });
                 }
                 Ok(Some((_, _, outcome))) => return outcome,
                 // It is another journal, or none that can be reached.
@@ -607,8 +619,8 @@ impl Changer {
                             }
                     );
                     return Outcome::CutOff(CutOff {
+                        reversible: !erases && why != Why::NotReversible,
                         why,
-                        reversible: !erases,
                         written,
                         most: match work.most.load(Ordering::Relaxed) {
                             0 => written + STRETCH,
@@ -623,7 +635,7 @@ impl Changer {
 
     /// The one disk that is `target`.
     fn find(&self, target: &Target) -> Result<Found, Why> {
-        let known = self.computer.disks().map_err(Why::Tool)?;
+        let known = self.computer.disks().map_err(Why::Unlisted)?;
         let is_it = |known: &crate::server::Known| {
             let (model, serial) = (known.model.as_str(), known.serial.as_str());
             (model, serial, known.length) == (&target.model, &target.serial, target.length)
@@ -653,6 +665,19 @@ impl Changer {
         let Found { listed, .. } = found;
         listed.allows(change)?;
         self.is_protected(listed, change)?;
+        if let Some(part) = number_of(change).and_then(|number| listed.part(number)) {
+            let place = (part.start, part.length);
+            let is_apart = table::is_apart(&*found.disk, listed.sector, place);
+            if !is_apart.map_err(|error| disk_failed(&error))? {
+                return Err(Why::OddTable);
+            }
+        }
+        let folder = self.journal().and_then(|journal| journal.folder());
+        if folder.is_some_and(|folder| self.computer.has(&found.name, &folder)) {
+            return Err(Why::Journal(
+                "it is on the disk that is to be changed".to_owned(),
+            ));
+        }
 
         let left = self.left_over()?.into_iter();
         let cut = |(_, target, _, outcome): (Name, Target, Change, Outcome)| {
@@ -744,6 +769,9 @@ impl Changer {
         if self.closing.load(Ordering::Relaxed) {
             return Outcome::NotDone(Why::Stopped);
         }
+        if let Err(why) = self.wait_for_ranges(work) {
+            return Outcome::NotDone(why);
+        }
         let Work { target, change, .. } = work;
         let went = self.find(target).and_then(|found| {
             if found.listed.etag != target.etag {
@@ -795,8 +823,8 @@ impl Changer {
                 }
             }
             Err(End::Not(why)) => {
-                // One that the journal has nothing of was never begun.
-                if matches!(self.state(name), Ok(Some(_)) | Err(_)) {
+                // The journal that is there now can be another one, which would be waited for if it were told of what it has nothing of.
+                if work.begun.load(Ordering::Relaxed) {
                     let _ = tell(&Patient::new(self, Some(&work.stop)), name, &not_done(&why));
                 }
                 Outcome::NotDone(why)
@@ -809,6 +837,7 @@ impl Changer {
     /// Prepares a change, and writes it in one last step.
     fn prepare(&self, name: Name, work: &Work, found: &Found) -> Result<(), End> {
         let begun = Patient::new(self, Some(&work.stop));
+        work.begun.store(true, Ordering::Relaxed);
         tell(
             &begun,
             name,
@@ -912,6 +941,10 @@ impl Changer {
             .ok_or(Why::OddTable)?;
         Ok(Step {
             halves: Some(halves),
+            first_was_whole: matches!(
+                table::half(&*found.disk, found.listed.sector, 1),
+                Ok(Some(_))
+            ),
             ..Step::default()
         })
     }
@@ -1023,7 +1056,8 @@ impl Changer {
         {
             return Err(Why::Changed);
         }
-        step.halves = self.halves(found, &after)?.halves;
+        let table = self.halves(found, &after)?;
+        (step.halves, step.first_was_whole) = (table.halves, table.first_was_whole);
         Ok(step)
     }
 
@@ -1076,8 +1110,17 @@ impl Changer {
 
     /// Writes over a part or a disk, from the start or from where it was cut off.
     fn erase(&self, name: Name, work: &Work, found: &Found, far: Option<Far>) -> Result<(), End> {
+        // One that was begun stays cut off, whatever keeps it from going on.
+        let begun_before = far.is_some();
+        let not = |why| {
+            if begun_before {
+                End::Cut(why)
+            } else {
+                End::Not(why)
+            }
+        };
         let part = number_of(&work.change)
-            .map(|number| found.listed.part(number).ok_or(Why::NoPart))
+            .map(|number| found.listed.part(number).ok_or(not(Why::NoPart)))
             .transpose()?;
         let (from, length) =
             part.map_or((0, found.listed.length), |part| (part.start, part.length));
@@ -1094,22 +1137,13 @@ impl Changer {
         };
         // Nothing is erased before it is known that a computer could start from it here.
         let safe = far.as_ref().map_or(0, |far| far.safe);
-        // One that was begun stays cut off, whatever keeps it from going on.
-        let begun_before = far.is_some();
-        let not = |why| {
-            if begun_before {
-                End::Cut(why)
-            } else {
-                End::Not(why)
-            }
-        };
         if let (Some(image), Some(far), true) = (&mut image, &far, work.checks) {
             image.compare(far).map_err(not)?;
         }
         if let Some(image) = &mut image {
             let first = image.next_stretch(safe).map_err(not)?;
             if safe == 0 && part.is_none() && holds::is_missized(first, found.listed.sector) {
-                return Err(Why::Missized.into());
+                return Err(not(Why::Missized));
             }
         }
         if let (
@@ -1130,6 +1164,7 @@ impl Changer {
         let begun = match far {
             None => {
                 let asked = asked(&work.target, &work.change);
+                work.begun.store(true, Ordering::Relaxed);
                 let begun = Erasing::begin(
                     &*found.disk,
                     &until_stopped,
@@ -1199,6 +1234,7 @@ impl Changer {
     }
 
     fn resume(&self, name: Name, work: &Work, state: State, way: Way) -> Result<Outcome, Why> {
+        self.wait_for_ranges(work)?;
         let found = self.find(&work.target)?;
         self.is_protected(&found.listed, &work.change)?;
         let whole = matches!(
@@ -1225,6 +1261,18 @@ impl Changer {
         };
         if self.is_busy(name, &found.listed) {
             return Err(Why::Busy);
+        }
+        if let State::Ready { step, .. } = &state {
+            // After a program has ended, the system can give back what the disk doesn't have yet.
+            found.disk.keep().map_err(|error| disk_failed(&error))?;
+            if step.is_complete(&*found.disk, name) {
+                return Ok(self.over(name, work, &found, Ok(())));
+            }
+            // A part that is made can have files on it as soon as the system sees it.
+            let is_made = matches!(work.change, Change::Make { .. });
+            if way == Way::Reverse && is_made && step.is_shown(&*found.disk) {
+                return Err(Why::NotReversible);
+            }
         }
         let mut uses: Vec<_> = found
             .listed
@@ -1286,8 +1334,40 @@ impl Changer {
         }
     }
 
-    /// How small and how large a part can be.
-    pub(crate) fn range(&self, target: &Target, number: u64) -> Result<(u64, u64), Why> {
+    fn ranges(&self) -> MutexGuard<'_, Vec<Arc<Work>>> {
+        self.ranges.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until each range on the same disk that no one waits for any more has let go of its part, which takes a moment.
+    fn wait_for_ranges(&self, work: &Work) -> Result<(), Why> {
+        let is_left = |range: &Arc<Work>| range.is_stopped() && range.target.is_same(&work.target);
+        while self.ranges().iter().any(is_left) {
+            if work.is_stopped() {
+                return Err(Why::Stopped);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    /// Has `work` known as a range that is worked out, until what this gives is dropped.
+    pub(crate) fn ranging<'a>(&'a self, work: &'a Arc<Work>) -> impl Drop + use<'a> {
+        struct Ranged<'a>(&'a Changer, &'a Arc<Work>);
+        impl Drop for Ranged<'_> {
+            fn drop(&mut self) {
+                self.0.ranges().retain(|range| !Arc::ptr_eq(range, self.1));
+            }
+        }
+        self.ranges().push(work.clone());
+        Ranged(self, work)
+    }
+
+    /// How small and how large the part can be that `work` would resize. It goes on until that is stopped.
+    pub(crate) fn range(&self, work: &Arc<Work>) -> Result<(u64, u64), Why> {
+        // It is known as a range until it has let go of the part.
+        let _ranged = self.ranging(work);
+        self.wait_for_ranges(work)?;
+        let (target, number) = (&work.target, number_of(&work.change).ok_or(Why::NoPart)?);
         let found = self.find(target)?;
         if found.listed.etag != target.etag {
             return Err(Why::Changed);
@@ -1297,15 +1377,14 @@ impl Changer {
             number,
             length: part.length,
         };
-        let work = Work::new(target.clone(), same.clone());
         // No name is this one's.
-        let _claimed = self.check(Name::new(), &found, &same, &work)?;
+        let _claimed = self.check(Name::new(), &found, &same, work)?;
         let kind = format_of(part).ok_or(Why::NotResizable)?;
         let view = self.view(&found, (part.start, part.length), InUse::all())?;
         kind.check(&view.file(), &work.stop)
             .map_err(|refused| why(&view, refused))?;
         if kind == Format::Ext4 {
-            self.is_closed(&work, &found, part, kind)?;
+            self.is_closed(work, &found, part, kind)?;
         }
         let least = kind
             .smallest(&view.file(), &work.stop)

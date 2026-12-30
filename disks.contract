@@ -39,7 +39,7 @@ listing = server:Disk(name text 256, model text 256, serial text 256, attached t
         / server:Noted(change exact 16) listing / server:Protected(reason text 1024) listing
         / server:Read listing
         / server:Listed / server:Unlisted(reason text 1024)
-limit list 4
+limit list 1
 pace list server 64
 cancel list client 0
 
@@ -47,7 +47,7 @@ cancel list client 0
 # and a place on the disk for those that have one.
 kind range = client:Range(target bytes 1024, number u64) ranging
 ranging = server:Between(least u64, most u64) / server:NoRange(why u64, text text 4096, at u64)
-limit range 2
+limit range 1
 cancel range client 0
 
 # Makes a change, by a name of 16 random bytes that the client gives it. A name that the server knows is the same change, and
@@ -64,7 +64,7 @@ changing = server:Far(done u64, of u64) changing / server:Wants(from u64) changi
          / server:Done(windows_checks bool, restart bool) / server:NotDone(why u64, text text 4096, at u64)
          / server:NotKnown(why u64, text text 4096, at u64)
          / server:CutOff(reversible bool, written u64, most u64, why u64, text text 4096, at u64) / server:NoChange
-limit change 4
+limit change 3
 pace change server 8
 cancel change client 0
 
@@ -73,7 +73,7 @@ cancel change client 0
 kind image = client:Image(name exact 16, from u64) sending
 sending = client:Bytes(bytes bytes 65536) sending / client:All sent
 sent = server:Enough
-limit image 2
+limit image 1
 pace image client 16
 cancel image client 0
 cancel image server 0
@@ -90,7 +90,7 @@ telling = server:UnderWay(name exact 16, target bytes 1024, change bytes 1024) t
         / server:WasCutOff(name exact 16, target bytes 1024, change bytes 1024, reversible bool, written u64, most u64,
                            why u64, text text 4096, at u64) telling
         / server:Told / server:Untold(why u64, text text 4096, at u64)
-limit changes 2
+limit changes 1
 pace changes server 16
 cancel changes client 0
 
@@ -99,19 +99,19 @@ cancel changes client 0
 kind keep = server:Keep(name exact 16) keeping
 keeping = server:Piece(piece bytes 65536) keeping / server:Whole judging
 judging = client:Safe / client:Unsafe(reason text 1024)
-limit keep 4
+limit keep 3
 pace keep server 16
 kind erase = server:Erase(name exact 16) judging
-limit erase 4
+limit erase 1
 kind recall = server:Recall(name exact 16) recalling
 recalling = client:Recorded(piece bytes 65536) recalling / client:RecordEnds recalling / client:Recalled
           / client:Lost(reason text 1024)
-limit recall 4
+limit recall 2
 pace recall client 16
 cancel recall server 0
 kind which = server:Which naming
 naming = client:Name(name exact 16) naming / client:Named / client:Unnamed(reason text 1024)
-limit which 2
+limit which 1
 pace which client 64
 cancel which server 0
 

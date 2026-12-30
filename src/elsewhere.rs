@@ -34,6 +34,9 @@ impl Computer for Elsewhere {
     fn claim(&self, _: &str, _: Option<u64>) -> io::Result<Box<dyn Send>> {
         none()
     }
+    fn has(&self, _: &str, _: &std::path::Path) -> bool {
+        false
+    }
     fn take_up(&self, _: &str) -> bool {
         false
     }
