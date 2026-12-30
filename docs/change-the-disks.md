@@ -138,7 +138,8 @@ fn a_new_part(start: u64, length: u64) -> Change {
 - **`stop` never waits for a change.** It knows only those that the server has begun. A `make` that still waits for
   room is taken back by dropping its future.
 - **An application's community has room for 8 streams of each side's** for Portal Disks, besides its own and those of
-  other libraries.
+  other libraries, and for what each side can send in them. `contracts_portal::session` gives the settings that the
+  application's whole contract needs.
 
 ## Write a disk image
 
