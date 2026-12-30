@@ -1792,6 +1792,9 @@ struct Claims {
     /// Each read of the disk by a tool takes a while, or fails.
     is_slow: AtomicBool,
     fails: AtomicBool,
+    /// Someone has the disk when it is looked at and not when it is claimed, or the other way round.
+    is_only_seen: AtomicBool,
+    is_only_met: AtomicBool,
 }
 
 /// A disk of which each read by a tool takes a while, or fails.
@@ -1822,7 +1825,8 @@ impl crate::server::Computer for Claims {
     }
     fn is_held(&self, name: &str) -> bool {
         // As the system says of what someone has for himself.
-        self.is_taken.load(Ordering::SeqCst) || self.linux.is_held(name)
+        let is_seen = |flag: &AtomicBool| flag.load(Ordering::SeqCst);
+        is_seen(&self.is_taken) || is_seen(&self.is_only_seen) || self.linux.is_held(name)
     }
     fn open(&self, name: &str) -> io::Result<Box<dyn crate::bytes::Bytes>> {
         let disk = self.linux.open(name)?;
@@ -1844,7 +1848,7 @@ impl crate::server::Computer for Claims {
             !self.panics.load(Ordering::SeqCst),
             "no one thought of this"
         );
-        if self.is_taken.load(Ordering::SeqCst) {
+        if self.is_taken.load(Ordering::SeqCst) || self.is_only_met.load(Ordering::SeqCst) {
             return Err(io::ErrorKind::ResourceBusy.into());
         }
         self.claimed.lock().expect("unpoisoned").push(part);
@@ -1866,6 +1870,8 @@ async fn what_a_change_touches_is_claimed_and_no_more() {
         says_nothing: AtomicBool::new(false),
         is_slow: AtomicBool::new(false),
         fails: AtomicBool::new(false),
+        is_only_seen: AtomicBool::new(false),
+        is_only_met: AtomicBool::new(false),
     });
     let kept = bench.kept.path().to_owned();
     let watched = |bench: &mut Bench| {
@@ -2101,6 +2107,8 @@ async fn why_no_disk_is_known_is_said_and_a_change_can_go_on_afterwards() {
             says_nothing: AtomicBool::new(true),
             is_slow: AtomicBool::new(false),
             fails: AtomicBool::new(false),
+            is_only_seen: AtomicBool::new(false),
+            is_only_met: AtomicBool::new(false),
         });
         let kept = bench.kept.path().to_owned();
         bench.changer = Arc::new(Changer::new(
@@ -2468,6 +2476,8 @@ async fn a_range_that_no_one_waits_for_is_waited_out() {
         says_nothing: AtomicBool::new(false),
         is_slow: AtomicBool::new(false),
         fails: AtomicBool::new(false),
+        is_only_seen: AtomicBool::new(false),
+        is_only_met: AtomicBool::new(false),
     });
     let kept = bench.kept.path().to_owned();
     bench.changer = Arc::new(Changer::new(
@@ -2712,6 +2722,8 @@ async fn a_disk_that_answers_slowly_is_listed_and_its_changes_can_be_stopped() {
         says_nothing: AtomicBool::new(false),
         is_slow: AtomicBool::new(true),
         fails: AtomicBool::new(false),
+        is_only_seen: AtomicBool::new(false),
+        is_only_met: AtomicBool::new(false),
     };
     let server = crate::Server::of(slow());
     let listed = tokio::spawn(async move { super::listed(&server).await });
@@ -2752,6 +2764,8 @@ async fn where_a_windows_can_be_asleep_nothing_beside_it_is_changed() {
         says_nothing: AtomicBool::new(false),
         is_slow: AtomicBool::new(false),
         fails: AtomicBool::new(true),
+        is_only_seen: AtomicBool::new(false),
+        is_only_met: AtomicBool::new(false),
     };
     let kept = bench.kept.path().to_owned();
     bench.changer = Arc::new(Changer::new(
@@ -2924,6 +2938,8 @@ async fn what_looks_at_a_disk_for_a_moment_is_waited_out() {
         says_nothing: AtomicBool::new(false),
         is_slow: AtomicBool::new(false),
         fails: AtomicBool::new(false),
+        is_only_seen: AtomicBool::new(false),
+        is_only_met: AtomicBool::new(false),
     });
     let kept = bench.kept.path().to_owned();
     bench.changer = Arc::new(Changer::new(
@@ -2969,4 +2985,44 @@ async fn what_looks_at_a_disk_for_a_moment_is_waited_out() {
     assert_eq!(stopped, Ok(Outcome::NotDone(Why::Stopped)));
     let held = Outcome::NotDone(Why::InUse(Use::Held));
     assert_eq!(bench.make(format(None, None)).await, held);
+}
+
+#[tokio::test]
+async fn a_disk_that_is_taken_is_refused_whenever_that_is_found() {
+    let mut bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    let name = bench
+        .cut_in_the_last_step(Change::Delete { number: 1 })
+        .await;
+    let claims = Arc::new(Claims {
+        linux: Linux::at(bench.computer.path()),
+        claimed: Mutex::default(),
+        is_taken: AtomicBool::new(false),
+        panics: AtomicBool::new(false),
+        says_nothing: AtomicBool::new(false),
+        is_slow: AtomicBool::new(false),
+        fails: AtomicBool::new(false),
+        is_only_seen: AtomicBool::new(true),
+        is_only_met: AtomicBool::new(false),
+    });
+    let kept = bench.kept.path().to_owned();
+    bench.changer = Arc::new(Changer::new(
+        claims.clone(),
+        Arc::new(|_, _| None),
+        256 * MIB,
+        kept,
+    ));
+    bench.changer.attach(Some(bench.journal.clone()));
+    let before = bench.image();
+    let held = Why::InUse(Use::Held);
+    for only in [&claims.is_only_seen, &claims.is_only_met] {
+        claims.is_only_seen.store(false, Ordering::SeqCst);
+        only.store(true, Ordering::SeqCst);
+        let work = bench.changer.go_on(name, Way::Finish).expect("goes on");
+        let Outcome::CutOff(cut) = ended(&work).await else {
+            panic!("it is still cut off")
+        };
+        assert_eq!(cut.why, held);
+        assert!(bench.image() == before);
+    }
 }
