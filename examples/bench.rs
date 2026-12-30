@@ -287,7 +287,7 @@ mod on_linux {
                 }
                 Said::Over(outcome) => {
                     println!("over {outcome:?}");
-                    if !matches!(outcome, Outcome::CutOff(_)) {
+                    if matches!(outcome, Outcome::Done { .. } | Outcome::NotDone(_)) {
                         client.forget(changing.name()).await?;
                     }
                     return Ok(());
