@@ -1,13 +1,51 @@
 # Portal Disks
 
-A library for seeing and changing another computer's disks. The two connect through
-[Portal](https://github.com/goldenwitch/portal), so the other one needs no public address. It is made for applications
-that connect computers for their own reasons, such as [Portal Rescue](https://github.com/goldenwitch/portal-rescue).
+A Rust library for seeing and changing another computer's disks: their partitions, the filesystems on them, and disk
+images. The two computers connect through [Portal](https://github.com/goldenwitch/portal), so the other one needs no
+public address. It is made for applications that connect two computers for their own reasons, such as one that rescues a
+computer that won't start.
 
-[`docs`](docs) says how to do each thing that the library can do:
+> [!WARNING]
+> Portal Disks writes to disks as root, and a change that goes wrong can destroy everything on a disk. Have what
+> matters elsewhere before you change one.
 
-- [See the disks](docs/see-the-disks.md)
-- [Change the disks](docs/change-the-disks.md)
+## What it does
+
+- **[See the disks](docs/see-the-disks.md):** their partitions, what is on them, how much is free, and what has them in
+  use. Nothing is written to a disk.
+- **[Change the disks](docs/change-the-disks.md):** make, delete, resize and format partitions, give a disk an empty
+  table, and write a disk image. A change that was cut off can be finished, and some can be reversed.
+
+The computer with the disks runs Linux, and the program there is root. The other runs Linux or Windows.
+
+## What it does not do
+
+- **It doesn't choose who may change a disk.** With a journal attached, whoever is at the other side of the session can
+  change each disk that isn't in use. The application decides whom it connects, and [which disks it
+  protects](docs/change-the-disks.md#set-up-the-server).
+- **It doesn't wipe.** Deleting a partition, or giving a disk an empty table, leaves most of what was there on the disk,
+  where others can recover it.
+- It doesn't undo a change that is done.
+- It resizes NTFS and ext filesystems, and no others. It can erase encrypted, RAID and LVM partitions, and not resize
+  them.
+
+## Try it
+
+You need git, the current stable Rust and, on Linux, the packages under [Develop it](#develop-it).
+
+```sh
+git clone https://github.com/goldenwitch/portal-disks
+cd portal-disks
+cargo test
+```
+
+The tests change disks that are files or in memory, and none of your computer's own. On Linux, the clone has to be on a
+disk, and not in memory or in a container's own layer, where a journal can't be kept.
+
+To use the library in an application of your own, start from [See the disks](docs/see-the-disks.md#set-up). To change a
+disk that is a file, use [`Server::with_loops`](docs/change-the-disks.md).
+
+## Design
 
 [`design`](design) says what the library is to do, and is ahead of what it can:
 
@@ -16,6 +54,11 @@ that connect computers for their own reasons, such as [Portal Rescue](https://gi
 - [What becomes of a change](design/changes.md): its states, charted, and what is there after it was cut off.
 - [Walkthroughs](design/walkthroughs.md): what happens, step by step, in each thing that a person does.
 - [Vocabulary](design/vocabulary.md)
+
+## Ask, or report a problem
+
+[Open an issue](https://github.com/goldenwitch/portal-disks/issues). For a weakness that someone could use against
+others, [report it privately](https://github.com/goldenwitch/portal-disks/security/advisories/new).
 
 ## Develop it
 
