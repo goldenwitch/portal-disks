@@ -1,10 +1,24 @@
 # The bench program is for virtual machines (bench/linux.py), and isn't tested itself.
 exclude_globs = ["examples/**"]
 exclude_re = [
-    # Only root can have a device for itself or change what the system has of a disk, and the tests aren't run as root.
+    # Only root can have a device for itself or change what the system has of a disk, and the tests aren't run as root. One of them is, and so are
+    # the virtual machines of bench/linux.py, without mutants.
     "is_held",
     "take_up",
-    "tell_the_system",
+    "tells?_the_system",
     "with_loops",
     "forget -> io::Result",
+    "in <impl Computer for Linux>::claim",
+    "<impl Device for Opened>::keep",
+    # It is about a record of 1 GiB.
+    "in kinds",
+    "asking.rs:.* replace << with >>",
+    # The engine asks these of no journal.
+    "Patient<'_>>::(changes|erase)",
+    # These come to the same as what they replace: telling the journal again what it has, asking for the smallest size where the size stays, and
+    # holding back more than has to be.
+    "replace > with >= in Erasing<'a>::allow",
+    "replace < with <= in Changer::resized",
+    "replace > with >= in Changer::resized",
+    "replace / with % in Changer::resized",
 ]

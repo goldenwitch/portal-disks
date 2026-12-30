@@ -148,14 +148,7 @@ impl Disk {
         if let Some(why) = &self.protected {
             return Err(Why::Protected(why.clone()));
         }
-        let long = match change {
-            Change::Make { name, .. } | Change::Format { name, .. } => name.len(),
-            Change::Image { mark, .. } => mark.len(),
-            _ => 0,
-        };
-        if long > Change::TEXT {
-            return Err(Why::TooLong);
-        }
+        change.is_short()?;
         let whole = matches!(
             change,
             Change::Format { number: None, .. } | Change::Image { number: None, .. }
@@ -512,7 +505,21 @@ impl Format {
 
 impl Change {
     /// The most bytes of a name for a part or a filesystem, and of a disk image's mark.
-    pub(crate) const TEXT: usize = 256;
+    const TEXT: usize = 256;
+
+    /// Checks that a name or a mark in it isn't too long.
+    pub(crate) fn is_short(&self) -> Result<(), Why> {
+        let length = match self {
+            Self::Make { name, .. } | Self::Format { name, .. } => name.len(),
+            Self::Image { mark, .. } => mark.len(),
+            _ => 0,
+        };
+        if length > Self::TEXT {
+            Err(Why::TooLong)
+        } else {
+            Ok(())
+        }
+    }
 
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut to = Vec::new();
@@ -612,12 +619,7 @@ impl Change {
             },
             _ => return None,
         };
-        let short = match &change {
-            Self::Make { name, .. } | Self::Format { name, .. } => name.len() <= Self::TEXT,
-            Self::Image { mark, .. } => mark.len() <= Self::TEXT,
-            _ => true,
-        };
-        (from.0.is_empty() && short).then_some(change)
+        (from.0.is_empty() && change.is_short().is_ok()).then_some(change)
     }
 }
 

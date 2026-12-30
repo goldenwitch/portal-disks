@@ -517,6 +517,7 @@ async fn a_disk_image_is_written_and_the_rest_of_the_disk_can_be_used() {
     assert_eq!(work.progress(), (45 * MIB, 45 * MIB));
     bench.changer.forget(name).expect("told");
     assert!(bench.image()[..image.len()] == image);
+    assert!(bench.image()[image.len()..].iter().all(|&byte| byte == 0));
     let disk = bench.disk().await;
     assert_eq!(parts(&disk).2, [(11, 68)]);
     // The table is fitted to the disk as the next part is made.
@@ -1427,4 +1428,39 @@ async fn one_that_was_reversed_meanwhile_is_not_finished() {
         bench.changer.go_on(name, Way::Finish, false).map(drop),
         Err(Why::NoPart)
     );
+}
+
+#[tokio::test]
+async fn a_table_with_one_half_that_is_whole_is_changed_by_that() {
+    let bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 10, None)).await, DONE);
+    assert_eq!(bench.make(make(20, 10, None)).await, DONE);
+    let ids = |image: &[u8]| -> Vec<[u8; 16]> {
+        [72, 1024 + 16, 1024 + 144]
+            .map(|at| {
+                image[if at == 72 { 512 + 56 } else { at }..][..16]
+                    .try_into()
+                    .expect("sixteen")
+            })
+            .into()
+    };
+    let mut each = ids(&bench.image());
+    // The first sector that a part can have, the table takes those before.
+    assert_eq!(bench.image()[512 + 40..512 + 48], 34_u64.to_le_bytes());
+    write(&bench.disk, 512, &[0; 512]);
+    assert_eq!(bench.make(Change::Delete { number: 1 }).await, DONE);
+    verified(&bench.disk);
+    assert_eq!(parts(&bench.disk().await).1.len(), 1);
+    assert_eq!(ids(&bench.image())[2], each[2]);
+    // Each has an identifier of its own, of the kind that is random.
+    assert!(
+        each.iter().all(|id| id[7] >> 4 == 4 && id[8] >> 6 == 2),
+        "{each:?}"
+    );
+    let other = Bench::new(40);
+    assert_eq!(other.make(make(2, 10, None)).await, DONE);
+    each.push(ids(&other.image())[0]);
+    each.sort();
+    each.dedup();
+    assert_eq!(each.len(), 4);
 }

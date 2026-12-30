@@ -320,3 +320,47 @@ async fn a_client_that_keeps_no_journal_changes_nothing() {
     assert!(pair.image().iter().all(|&byte| byte == 0));
     let _ = &pair.computer;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_is_no_longer_followed_makes_room_for_another() {
+    let pair = Pair::new(40);
+    let joined = pair.join().await;
+    let target = joined.disk().await.target();
+    let change = Change::Image {
+        number: None,
+        length: None,
+        mark: Vec::new(),
+    };
+    let mut first = joined
+        .client
+        .make(Name::new(), &target, &change)
+        .await
+        .expect("asked");
+    assert_eq!(first.next().await, Ok(Said::Wants { from: 0 }));
+    // Without a length, how far it is is all that is known.
+    let mut feeding = first.feed().await.expect("fed");
+    feeding
+        .give(&vec![1; 17 * MIB as usize])
+        .await
+        .expect("taken");
+    assert_eq!(
+        first.next().await,
+        Ok(Said::Far {
+            done: 16 * MIB,
+            of: None
+        })
+    );
+    for _ in 0..12 {
+        let mut again = joined.client.follow(first.name()).await.expect("asked");
+        assert!(again.next().await.is_ok());
+    }
+    drop(feeding);
+    assert!(matches!(first.outcome().await, Ok(Outcome::CutOff(_))));
+    lose(&joined.session);
+    // The session learns of it a moment later.
+    while joined.client.follow(Name::new()).await.is_ok() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let lost = joined.client.make(Name::new(), &target, &change).await;
+    assert_eq!(lost.map(|_| ()), Err(NotAnswered::Lost));
+}

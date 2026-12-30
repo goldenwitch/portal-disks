@@ -62,6 +62,7 @@ impl Computer {
     }
 
     pub(super) fn new() -> Self {
+        super::end_in_time();
         let made = Self(tempfile::tempdir().expect("a folder"));
         for folder in ["sys/block", "proc/self", "dev"] {
             fs::create_dir_all(made.0.path().join(folder)).expect("made");
@@ -484,6 +485,7 @@ async fn only_disks_are_listed() {
     computer.disk("sdc", 2, "x");
     computer.put("sys/block/sdc/hidden", "1\n");
     computer.put("sys/block/loop0/size", "4096\n");
+    computer.put("sys/block/loop0/loop/backing_file", "/disk\n");
     let disk = computer.only().await;
     assert_eq!(disk.name, "sda");
     assert!(disk.removable && disk.read_only);
@@ -663,4 +665,18 @@ async fn a_part_that_goes_on_past_the_end_is_looked_at_as_far_as_the_disk_goes()
     let disk = computer.only().await;
     let part = parts(&disk).1[0];
     assert_eq!((part.length, &part.holds), (20 * MIB, &Holds::Empty));
+}
+
+#[tokio::test]
+async fn a_table_is_there_on_a_disk_of_two_mebibytes_and_on_none_smaller() {
+    let computer = Computer::new();
+    let disk = computer.disk("sda", 2, "x");
+    write(
+        &disk,
+        0,
+        &sector([slot(0x83, 2048, 1024), NONE, NONE, NONE]),
+    );
+    assert_eq!(numbered(&computer.only().await), [(1, 2048, 1024)]);
+    computer.put("sys/block/sda/size", "4095");
+    assert_eq!(computer.only().await.has, Has::Whole(Holds::Unknown));
 }

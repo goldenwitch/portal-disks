@@ -286,10 +286,8 @@ impl<S: Session> Client<S> {
         target: &Target,
         change: &Change,
     ) -> Result<Changing<S>, NotAnswered> {
+        change.is_short().map_err(NotAnswered::Refused)?;
         let (target, change) = (target.to_bytes(), change.to_bytes());
-        if target.len() > 1024 || change.len() > 1024 {
-            return Err(NotAnswered::Refused(Why::TooLong));
-        }
         self.changing(
             name,
             disks::Make {
@@ -433,11 +431,8 @@ impl<S: Session> Client<S> {
                 is,
             })
         };
-        loop {
-            // No server has so many disks.
-            if known.len() > 10_000 {
-                return Err(NotAnswered::Fault);
-            }
+        // No server has so many disks.
+        for _ in 0..10_000 {
             known.push(match said.next().await {
                 Next::Received(changes::Received::UnderWay(it)) => {
                     read(it.name, &it.target, &it.change, Is::UnderWay)?
@@ -462,6 +457,7 @@ impl<S: Session> Client<S> {
                 Next::End(end) => return Err(over(&end)),
             });
         }
+        Err(NotAnswered::Fault)
     }
 }
 

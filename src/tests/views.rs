@@ -25,6 +25,7 @@ struct Disk {
 impl Disk {
     /// A disk of `mib`, whose bytes are all something.
     fn new(mib: u64) -> Self {
+        super::end_in_time();
         let folder = tempfile::tempdir().expect("a folder");
         let path = folder.path().join("disk");
         std::fs::write(&path, vec![0xA5; (mib * MIB) as usize]).expect("made");
@@ -238,4 +239,19 @@ fn what_is_read_back_is_what_was_written() {
         assert!(back == bytes, "{at}");
     }
     assert!(disk.read_back(&mut [0; 512], MIB).is_err());
+}
+
+#[test]
+fn a_view_leaves_nothing_behind() {
+    let disk = Disk::new(4);
+    let view = disk.view((0, 4 * MIB), InUse::all());
+    let folder = view.file().parent().expect("a folder").to_owned();
+    let is_mounted = || {
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .expect("read")
+            .contains(folder.to_str().expect("text"))
+    };
+    assert!(is_mounted());
+    drop(view);
+    assert!(!is_mounted() && !folder.exists());
 }

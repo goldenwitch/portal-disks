@@ -105,6 +105,7 @@ pub(super) fn known(name: &str, held: &Held) -> Known {
 
 /// A server of these disks, how often one was opened, and what lets one answer that doesn't.
 pub(super) fn serving(disks: Vec<(Known, Option<Held>)>) -> (Server, Arc<AtomicUsize>, Sender<()>) {
+    super::end_in_time();
     let (let_answer, answer) = channel();
     let opened = Arc::new(AtomicUsize::new(0));
     let made = Made {
@@ -288,6 +289,10 @@ async fn what_changes_how_text_is_shown_is_taken_out() {
             at: "/a\u{7}".to_owned(),
         }
         .into(),
+        disks::Protected {
+            reason: "\u{7}all".to_owned(),
+        }
+        .into(),
         a_part(1),
         disks::Filesystem {
             kind: "nt\0fs".to_owned(),
@@ -311,6 +316,13 @@ async fn what_changes_how_text_is_shown_is_taken_out() {
         }
         .into(),
         a_part(2),
+        disks::Noted { change: [3; 16] }.into(),
+        disks::Protected {
+            reason: "\u{7}no".to_owned(),
+        }
+        .into(),
+        Says::Read,
+        a_disk("sda9"),
         disks::Member {
             kind: "\u{1}".to_owned(),
         }
@@ -330,7 +342,7 @@ async fn what_changes_how_text_is_shown_is_taken_out() {
         Says::Read,
     ];
     let disks = told(says, Says::Listed).await.expect("listed");
-    let [a, b, c] = &disks[..] else {
+    let [a, m, b, c] = &disks[..] else {
         panic!("{disks:?}")
     };
     assert_eq!(
@@ -367,7 +379,13 @@ async fn what_changes_how_text_is_shown_is_taken_out() {
         one.uses,
         [Use::Swap, Use::Under(replaced()), Use::Open(replaced())]
     );
-    assert_eq!(two.holds, Holds::Member(replaced()));
+    assert_eq!(two.holds, Holds::CutOff(crate::Name([3; 16])));
+    assert_eq!(two.protected, Some("\u{fffd}no".to_owned()));
+    assert_eq!(
+        (&one.protected, &a.protected),
+        (&None, &Some("\u{fffd}all".to_owned()))
+    );
+    assert_eq!(m.has, Has::Whole(Holds::Member(replaced())));
     assert_eq!(b.has, Has::Whole(Holds::Unread(replaced())));
     assert_eq!(c.has, Has::Whole(Holds::Encrypted(replaced())));
 }
@@ -387,6 +405,16 @@ async fn a_server_that_makes_no_sense_is_not_taken_at_its_word() {
         vec![a_disk("a")],
         vec![a_disk("a"), Says::Read],
         vec![a_disk("a"), a_disk("b")],
+        vec![a_disk("a"), a_disk("b"), Says::Empty, Says::Read],
+        vec![
+            a_disk("a"),
+            disks::Protected {
+                reason: String::new(),
+            }
+            .into(),
+            Says::Empty,
+            Says::Read,
+        ],
         vec![a_disk("a"), Says::Swapping, Says::Empty, Says::Read],
         vec![a_disk("a"), free(), Says::Empty, Says::Read],
         vec![a_disk("a"), a_part(1)],

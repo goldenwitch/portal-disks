@@ -38,6 +38,8 @@ run)
     # in a copy, as cargo-mutants makes them otherwise, the first mutant would build every dependency again. A
     # runner's checkout is thrown away, and one of a person's isn't, so elsewhere than in CI it is in a copy.
     export CARGO_INCREMENTAL=1
+    # A mutant can have a test wait for good. The tests then end themselves, well before the timeout.
+    export TESTS_END_AFTER=40
     place=()
     if [[ -n ${CI-} ]]; then
         cargo test --workspace --all-targets --no-run --profile mutants

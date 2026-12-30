@@ -26,6 +26,8 @@ impl Chance {
 }
 
 struct World {
+    /// Whether the disk gives back something else than it was given.
+    lies: bool,
     /// What a power failure leaves, and what was written since the disk last kept everything.
     kept: Vec<u8>,
     since: Vec<(usize, Vec<u8>)>,
@@ -117,6 +119,9 @@ impl Device for Cut {
         let world = self.world();
         assert!(world.since.is_empty());
         into.copy_from_slice(&world.kept[at as usize..][..into.len()]);
+        if world.lies {
+            into[0] ^= 1;
+        }
         Ok(())
     }
 }
@@ -223,6 +228,7 @@ fn prepared(seed: u64, with_note: bool) -> State {
     let (few, many) = if with_note { (30, 60) } else { (11, 22) };
     let left = chance.below(few);
     let world = World {
+        lies: false,
         kept: old.clone(),
         since: Vec::new(),
         records: Vec::new(),
@@ -345,6 +351,7 @@ fn erased(seed: u64) -> State {
     let clear = [(length - 4096, 4096)];
     let left = chance.below(40);
     let world = World {
+        lies: false,
         kept: old.clone(),
         since: Vec::new(),
         records: Vec::new(),
@@ -458,6 +465,7 @@ fn what_something_else_wrote_since_is_not_written_over() {
         let mut kept = old.clone();
         change(&mut kept);
         let world = World {
+            lies: false,
             kept,
             since: Vec::new(),
             records: Vec::new(),
@@ -497,4 +505,40 @@ fn what_something_else_wrote_since_is_not_written_over() {
     }
     // What it doesn't write is no matter.
     assert!(on(&|kept| kept[FREE.0 as usize] ^= 1).is_ok());
+}
+
+#[test]
+fn a_disk_that_does_not_keep_what_it_was_given_is_found_out() {
+    for lies in [false, true] {
+        let mut chance = Chance(3);
+        let (old, image) = (disk(&mut chance, 4 * MIB), disk(&mut chance, 4 * MIB));
+        let world = World {
+            lies,
+            kept: old,
+            since: Vec::new(),
+            records: Vec::new(),
+            left: 100,
+            chance,
+        };
+        let cut = Cut(Arc::new(Mutex::new(world)));
+        let mut erasing =
+            Erasing::begin(&cut, &cut, NAME, (0, 4 * MIB), ASKED.to_vec(), &[]).expect("begun");
+        for stretch in image.chunks(3 << 19) {
+            erasing.stretch(stretch).expect("written");
+        }
+        // The first MiB is compared with what the application gave, and what is on the disk with its digests.
+        let went = erasing.end(&image[..MIB as usize]);
+        match went {
+            Ok(()) => assert!(!lies),
+            Err(Stopped::Differs { at }) => assert!(lies && at == 0, "{at}"),
+            Err(other) => panic!("{other:?}"),
+        }
+        assert_eq!(
+            cut.world()
+                .records
+                .iter()
+                .any(|record| matches!(Record::from_bytes(record), Some(Record::Belongs(_)))),
+            !lies
+        );
+    }
 }
