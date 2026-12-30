@@ -432,3 +432,36 @@ async fn the_servers_application_says_what_is_protected_and_how_much_is_held_bac
         Ok(Outcome::NotKnown(Why::NoJournal))
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_image_whose_session_is_lost_at_once_keeps_no_disk_busy() {
+    let pair = Pair::new(40);
+    let first = pair.join().await;
+    let target = first.disk().await.target();
+    let image = Change::Image {
+        number: None,
+        length: None,
+        mark: Vec::new(),
+    };
+    let name = Name::new();
+    let mut changing = first
+        .client
+        .make(name, &target, &image)
+        .await
+        .expect("asked");
+    assert_eq!(changing.next().await, Ok(Said::Wants { from: 0 }));
+    let mut feeding = changing.feed().await.expect("fed");
+    // Less than what is written at once, so nothing is erased.
+    feeding.give(&vec![1; MIB as usize]).await.expect("taken");
+    lose(&first.session);
+    // The change learns of it while there is no journal to be reached.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let again = pair.join().await;
+    let over = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !pair.server.under_way().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    });
+    over.await.expect("it ends by itself");
+    assert_eq!(again.make(make(1, 1, None)).await, DONE);
+}
