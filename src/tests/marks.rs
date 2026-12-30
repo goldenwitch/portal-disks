@@ -536,3 +536,12 @@ fn what_is_in_use_is_counted_from_any_block() {
         (4096, 4096, 0, 0)
     );
 }
+
+#[test]
+fn a_new_id_says_that_it_is_random() {
+    for _ in 0..200 {
+        let id = crate::edit::random();
+        // The version is in the high half of a number that is written with its low byte first.
+        assert_eq!((id[7] >> 4, id[8] >> 6), (4, 2), "{id:?}");
+    }
+}

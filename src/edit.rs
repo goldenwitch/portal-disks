@@ -27,7 +27,7 @@ pub(crate) struct Gpt {
     odd: bool,
 }
 
-fn random() -> [u8; 16] {
+pub(crate) fn random() -> [u8; 16] {
     let mut id = [0; 16];
     getrandom::fill(&mut id).expect("the system gives random bytes");
     // Its version and variant, for one that is random.
