@@ -1,9 +1,9 @@
 # Portal Disks
 
 A Rust library for seeing and changing the disks of another computer: the partitions, the filesystems on them, and disk
-images. The two computers connect through [Portal](https://github.com/goldenwitch/portal), so the computer with the
-disks needs no public address. Portal Disks is made for applications that connect two computers for reasons of their
-own, such as rescuing a computer that won't start.
+images. The two computers connect through [Portal](https://github.com/goldenwitch/portal). One of the two, whichever it
+is, needs an address that the other can reach. Portal Disks is made for applications that connect two computers for
+reasons of their own, such as rescuing a computer that won't start.
 
 > [!WARNING]
 > Portal Disks writes to disks as root, and a change that goes wrong can destroy everything on a disk. Before you
