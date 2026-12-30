@@ -623,7 +623,7 @@ impl Changer {
 
     /// The one disk that is `target`.
     fn find(&self, target: &Target) -> Result<Found, Why> {
-        let known = self.computer.disks().map_err(Why::Tool)?;
+        let known = self.computer.disks().map_err(Why::Unlisted)?;
         let is_it = |known: &crate::server::Known| {
             let (model, serial) = (known.model.as_str(), known.serial.as_str());
             (model, serial, known.length) == (&target.model, &target.serial, target.length)

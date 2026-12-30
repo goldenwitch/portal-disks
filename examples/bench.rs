@@ -301,5 +301,5 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("Only Linux has a server.");
+    eprintln!("This changes the disks of a computer with Linux only.");
 }
