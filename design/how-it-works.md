@@ -188,7 +188,6 @@ application that asked for it has had the outcome. No change is made without one
   disks by model, serial and size, and by the note if there is one.
 - While the journal can't be reached, a change waits before the next thing that it has to tell it. It goes on only
   with a journal that has the records of it so far, as another can be attached meanwhile.
-- A journal is only for the version of the library that wrote it. Nothing carries it over to another.
 - What has a note that the journal has no record of can only be erased, by formatting it or writing a disk image to
   it.
 
