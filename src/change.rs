@@ -671,7 +671,7 @@ impl Change {
                 number: from.number()?,
                 length: from.number()?,
             },
-            // 4 and 5 were these, with the whole disk as part 0. A journal can have them from then, and they aren't to be misread.
+            // 4 and 5 were these in earlier versions, and in some of them the whole disk was part 0. So they aren't read.
             8 => Self::Format {
                 number: from.number_or_none()?,
                 format: Format::of(from.number()?)?,

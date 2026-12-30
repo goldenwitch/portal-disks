@@ -685,13 +685,19 @@ impl Changer {
 
     /// Tries again where a program has the disk open, or something that isn't named has it, once that has left it. The system itself looks at a disk
     /// after each change.
-    fn unless_passing<T>(&self, work: &Work, tries: impl Fn() -> Result<T, Why>) -> Result<T, Why> {
-        let until = Instant::now() + PASSING;
+    pub(crate) fn unless_passing<T>(
+        &self,
+        work: &Work,
+        tries: impl Fn() -> Result<T, Why>,
+    ) -> Result<T, Why> {
+        let mut until = None;
         loop {
             let went = tries();
             let Err(Why::InUse(by @ (Use::Open(_) | Use::Held))) = &went else {
                 return went;
             };
+            // From when it was found in use, as a look at a slow disk can take longer than this.
+            let until = *until.get_or_insert_with(|| Instant::now() + PASSING);
             if Instant::now() >= until {
                 return went;
             }

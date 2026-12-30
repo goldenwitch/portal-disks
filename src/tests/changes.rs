@@ -3081,3 +3081,19 @@ async fn to_wait_for_a_disk_does_not_have_the_system_look_at_it_again() {
     assert_eq!(bench.make(format(None, None)).await, DONE);
     assert_eq!(bench.make(format(None, None)).await, DONE);
 }
+
+#[tokio::test]
+async fn a_disk_that_is_slow_to_look_at_is_waited_for_as_well() {
+    let bench = Bench::new(40);
+    let (_, work, _feed) = bench.start(make(2, 10, None)).await;
+    assert_eq!(ended(&work).await, DONE);
+    let tries = AtomicUsize::new(0);
+    let went = bench.changer.unless_passing(&work, || {
+        if tries.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        Err(Why::InUse(Use::Held))
+    });
+    assert_eq!((went, tries.into_inner()), (Ok(()), 2));
+}
