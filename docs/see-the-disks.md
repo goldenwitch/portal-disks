@@ -5,8 +5,9 @@ A person sees which disks another computer has, how they are divided, what is on
 says how an application gives them that, and what the library does on each computer. [The
 vocabulary](../design/vocabulary.md) defines the words.
 
-The server runs Linux, and the program has to be root there. The client can run Windows or Linux. Nothing is written
-to a disk.
+The server runs Linux, and the program has to be root there. The client can run Windows or Linux. A server's program
+is built and runs on Windows too, where a listing fails and says that it needs Linux, and no disk can be changed.
+Nothing is written to a disk.
 
 ## Set up
 

@@ -87,7 +87,6 @@ impl Disk {
     }
 
     /// How much free space is right after a part, in bytes.
-    #[cfg(target_os = "linux")]
     pub(crate) fn free_after(&self, part: &Part) -> u64 {
         let end = part.start + part.length;
         let Has::Parts(_, spaces) = &self.has else {
@@ -356,7 +355,7 @@ pub enum Why {
     Missized,
     /// The server doesn't have this tool.
     Missing(String),
-    /// The filesystem is damaged, or its tool failed, and what it said.
+    /// The filesystem is damaged, its tool failed, or the server can't tell which disks it has, and what was said of it.
     Tool(String),
 }
 
@@ -660,7 +659,6 @@ impl Target {
 
 impl Why {
     /// As a number, a text and a place, for a message or a record.
-    #[cfg(target_os = "linux")]
     pub(crate) fn code(&self) -> (u64, String, u64) {
         let plain = |code| (code, String::new(), 0);
         match self {

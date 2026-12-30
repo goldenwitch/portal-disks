@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BUSL-1.1
 //! What doesn't need two computers.
 
-// There is a server on Linux alone.
 mod asked;
+mod elsewhere;
+// These change disks, or list them, as Linux does.
 #[cfg(target_os = "linux")]
 mod changes;
 #[cfg(target_os = "linux")]
