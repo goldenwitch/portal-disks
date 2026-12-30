@@ -3,19 +3,22 @@
 //! the rest goes to the disk at once. So the disk keeps the whole old filesystem until all that is held back is written.
 
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
-
-use fuser::{
-    BackgroundSession, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, Generation,
-    INodeNo, LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyEmpty, ReplyEntry,
-    ReplyWrite, Request, SetAttr, WriteFlags,
-};
 
 use crate::engine::{Device, Piece};
+
+#[cfg(target_os = "linux")]
+use crate::fuse::{Showing, show};
+
+/// Only Linux shows a view.
+#[cfg(not(target_os = "linux"))]
+enum Showing {}
+#[cfg(not(target_os = "linux"))]
+fn show(_: Arc<Shown>, _: &Path) -> io::Result<Showing> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 
 pub(crate) const BLOCK: u64 = 4096;
 
@@ -90,7 +93,7 @@ pub(crate) enum Failed {
     TooMuch,
 }
 
-struct Shown {
+pub(crate) struct Shown {
     disk: Arc<dyn Device>,
     from: u64,
     length: u64,
@@ -105,7 +108,7 @@ struct Shown {
 /// The view, for as long as it is held.
 pub(crate) struct View {
     shown: Arc<Shown>,
-    session: Option<BackgroundSession>,
+    session: Option<Showing>,
     folder: PathBuf,
 }
 
@@ -155,9 +158,7 @@ impl View {
         });
         let folder = among.join(format!("portal-disks-{}", crate::Name::new()));
         std::fs::create_dir(&folder)?;
-        let mut config = Config::default();
-        config.mount_options = vec![MountOption::FSName("portal-disks".to_owned())];
-        let session = fuser::spawn_mount(Files(shown.clone()), &folder, &config);
+        let session = show(shown.clone(), &folder);
         let session = session.inspect_err(|_| {
             let _ = std::fs::remove_dir(&folder);
         })?;
@@ -210,7 +211,7 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         // It is unmounted as the session goes.
-        drop(self.session.take());
+        self.session = None;
         let _ = std::fs::remove_dir(&self.folder);
     }
 }
@@ -220,7 +221,7 @@ impl Shown {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn read(&self, at: u64, size: u64) -> Result<Vec<u8>, Failed> {
+    pub(crate) fn read(&self, at: u64, size: u64) -> Result<Vec<u8>, Failed> {
         let state = self.state();
         let end = (at + size).min(state.size).max(at);
         // A tool can make the file longer or shorter. What is past the part is zeros.
@@ -247,7 +248,11 @@ impl Shown {
     }
 
     /// What the tool is told. It waits for as long as it has no answer, so it has one even if this goes wrong in a way that no one thought of.
-    fn answer<T>(&self, at: u64, does: impl FnOnce() -> Result<T, Failed>) -> Result<T, Errno> {
+    pub(crate) fn answer<T>(
+        &self,
+        at: u64,
+        does: impl FnOnce() -> Result<T, Failed>,
+    ) -> io::Result<T> {
         let went = std::panic::catch_unwind(std::panic::AssertUnwindSafe(does));
         let went = went.unwrap_or_else(|_| {
             let error = io::Error::other("the view of the part failed");
@@ -259,7 +264,7 @@ impl Shown {
         went.map_err(|failed| self.fail(failed))
     }
 
-    fn write(&self, at: u64, bytes: &[u8]) -> Result<(), Failed> {
+    pub(crate) fn write(&self, at: u64, bytes: &[u8]) -> Result<(), Failed> {
         let mut state = self.state();
         let end = at + bytes.len() as u64;
         if end > self.length {
@@ -314,114 +319,18 @@ impl Shown {
         Ok(())
     }
 
+    /// How long the file is.
+    pub(crate) fn size(&self) -> u64 {
+        self.state().size
+    }
+
+    pub(crate) fn cut_to(&self, size: u64) {
+        self.state().size = size;
+    }
+
     /// What the tool is told of a failure, which is kept to say more of it.
-    fn fail(&self, failed: Failed) -> Errno {
+    fn fail(&self, failed: Failed) -> io::Error {
         self.state().failed.get_or_insert(failed);
-        Errno::EIO
-    }
-}
-
-/// What the kernel asks for: a folder with one file in it.
-struct Files(Arc<Shown>);
-
-/// Nothing is kept by the kernel, since the size can change.
-const NOT_KEPT: Duration = Duration::ZERO;
-const FILE: INodeNo = INodeNo(2);
-
-impl Files {
-    fn about(&self, which: INodeNo) -> FileAttr {
-        let size = self.0.state().size;
-        let then = SystemTime::UNIX_EPOCH;
-        FileAttr {
-            ino: which,
-            size,
-            blocks: size / 512,
-            atime: then,
-            mtime: then,
-            ctime: then,
-            crtime: then,
-            kind: if which == FILE {
-                FileType::RegularFile
-            } else {
-                FileType::Directory
-            },
-            perm: 0o700,
-            nlink: 1,
-            uid: rustix::process::getuid().as_raw(),
-            gid: rustix::process::getgid().as_raw(),
-            rdev: 0,
-            blksize: BLOCK as u32,
-            flags: 0,
-        }
-    }
-}
-
-impl Filesystem for Files {
-    fn lookup(&self, _: &Request, _: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        if name == "part" {
-            reply.entry(&NOT_KEPT, &self.about(FILE), Generation(0));
-        } else {
-            reply.error(Errno::ENOENT);
-        }
-    }
-
-    fn getattr(&self, _: &Request, which: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        reply.attr(&NOT_KEPT, &self.about(which));
-    }
-
-    fn setattr(
-        &self,
-        _: &Request,
-        which: INodeNo,
-        set: SetAttr,
-        _: Option<FileHandle>,
-        _: bool,
-        reply: ReplyAttr,
-    ) {
-        // Some tools cut a file to the size of the filesystem. The part has what it had.
-        if let Some(size) = set.size {
-            self.0.state().size = size;
-        }
-        reply.attr(&NOT_KEPT, &self.about(which));
-    }
-
-    fn fsync(&self, _: &Request, _: INodeNo, _: FileHandle, _: bool, reply: ReplyEmpty) {
-        // The engine has the disk keep it all once the tool is done.
-        reply.ok();
-    }
-
-    fn read(
-        &self,
-        _: &Request,
-        _: INodeNo,
-        _: FileHandle,
-        at: u64,
-        size: u32,
-        _: OpenFlags,
-        _: Option<LockOwner>,
-        reply: ReplyData,
-    ) {
-        match self.0.answer(at, || self.0.read(at, u64::from(size))) {
-            Ok(bytes) => reply.data(&bytes),
-            Err(error) => reply.error(error),
-        }
-    }
-
-    fn write(
-        &self,
-        _: &Request,
-        _: INodeNo,
-        _: FileHandle,
-        at: u64,
-        bytes: &[u8],
-        _: WriteFlags,
-        _: OpenFlags,
-        _: Option<LockOwner>,
-        reply: ReplyWrite,
-    ) {
-        match self.0.answer(at, || self.0.write(at, bytes)) {
-            Ok(()) => reply.written(bytes.len() as u32),
-            Err(error) => reply.error(error),
-        }
+        io::Error::other("the view of the part failed")
     }
 }

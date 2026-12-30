@@ -59,6 +59,7 @@ pub(crate) struct Known {
 }
 
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct KnownPart {
     pub(crate) name: String,
     pub(crate) number: u64,
@@ -118,10 +119,14 @@ pub struct Server {
 }
 
 impl Server {
-    /// The computer that this program runs on. It needs root, to read the disks.
+    /// The computer that this program runs on. It needs root, to read the disks. Without Linux, a listing and each change fail, and say why.
     #[must_use]
     pub fn new() -> Self {
-        Self::of(crate::linux::Linux::at("/"))
+        #[cfg(target_os = "linux")]
+        let computer = crate::linux::Linux::at("/");
+        #[cfg(not(target_os = "linux"))]
+        let computer = crate::elsewhere::Elsewhere;
+        Self::of(computer)
     }
 
     pub(crate) fn of(computer: impl Computer) -> Self {
@@ -166,12 +171,11 @@ impl Server {
     /// the first session.
     #[must_use]
     pub fn with_loops(self) -> Self {
-        Self::with(
-            Arc::new(crate::linux::Linux::with_loops()),
-            self.protects,
-            self.most,
-            self.among,
-        )
+        #[cfg(target_os = "linux")]
+        let computer = Arc::new(crate::linux::Linux::with_loops());
+        #[cfg(not(target_os = "linux"))]
+        let computer = self.computer;
+        Self::with(computer, self.protects, self.most, self.among)
     }
 
     /// Attaches the journal, in place of any before it. No change is made without one.
