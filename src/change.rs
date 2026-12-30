@@ -4,7 +4,6 @@
 use std::fmt;
 
 use crate::disk::{Disk, Etag, Has, Holds, Part, Space, Table, Use};
-use crate::journal::Name;
 
 /// One thing to do to one disk. Places and lengths are in bytes, and are rounded down to whole MiB where a part ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -395,9 +394,6 @@ pub enum Why {
     Tool(String),
     /// The server can't tell which disks it has, and why.
     Unlisted(String),
-    /// The journal has a change of this name that this version of the library doesn't know, as one that another version began. Nothing is
-    /// changed until it is forgotten.
-    UnknownChange(Name),
     /// The name is another change's. The application gives each a new one.
     OtherChange,
     /// Only a part can have a filesystem put on it. A disk that is formatted has an empty table.
@@ -462,10 +458,6 @@ impl fmt::Display for Why {
             Self::Missized => f.write_str("the disk image is divided for sectors of another size"),
             Self::Missing(tool) => write!(f, "the other computer has no {tool}"),
             Self::Tool(said) => f.write_str(said),
-            Self::UnknownChange(name) => write!(
-                f,
-                "the journal has a change that this version doesn't know, by the name {name}"
-            ),
             Self::OtherChange => f.write_str("the name is another change's"),
             Self::OnlyPart => f.write_str("only a part can have a filesystem put on it"),
             Self::Unlisted(why) => {
@@ -626,7 +618,7 @@ impl Change {
                 format,
                 name,
             } => {
-                number(&mut to, 8);
+                number(&mut to, 4);
                 number_or_none(&mut to, *part);
                 number(&mut to, Format::code(*format));
                 field(&mut to, name.as_bytes());
@@ -636,7 +628,7 @@ impl Change {
                 length,
                 mark,
             } => {
-                number(&mut to, 9);
+                number(&mut to, 5);
                 number_or_none(&mut to, *part);
                 number_or_none(&mut to, *length);
                 field(&mut to, mark);
@@ -671,13 +663,12 @@ impl Change {
                 number: from.number()?,
                 length: from.number()?,
             },
-            // 4 and 5 were these in earlier versions, and in some of them the whole disk was part 0. So they aren't read.
-            8 => Self::Format {
+            4 => Self::Format {
                 number: from.number_or_none()?,
                 format: Format::of(from.number()?)?,
                 name: from.text()?,
             },
-            9 => Self::Image {
+            5 => Self::Image {
                 number: from.number_or_none()?,
                 length: from.number_or_none()?,
                 mark: from.bytes()?,
@@ -775,7 +766,6 @@ impl Why {
             Self::OnlyPart => plain(36),
             Self::OtherChange => plain(37),
             Self::Unsure => plain(38),
-            Self::UnknownChange(name) => (39, name.to_string(), 0),
         }
     }
 
@@ -819,10 +809,6 @@ impl Why {
             36 => Self::OnlyPart,
             37 => Self::OtherChange,
             38 => Self::Unsure,
-            39 => {
-                let name = u128::from_str_radix(&text, 16).ok()?;
-                Self::UnknownChange(Name(name.to_be_bytes()))
-            }
             _ => return None,
         })
     }

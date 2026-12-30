@@ -537,14 +537,8 @@ impl Changer {
     /// done, so no one may take it on meanwhile.
     pub(crate) fn outcome(&self, name: Name) -> Result<Option<(Target, Change, Outcome)>, Why> {
         let records = self.records(name)?;
-        // As one that another version of the library began. What became of it isn't known, so it isn't passed over. A record that came late,
-        // after those of its change were erased, says nothing.
-        let unknown = || Why::UnknownChange(name);
         let Some(state) = State::of(&records) else {
-            let begins =
-                |record: &Vec<u8>| Record::is_first(record) || Record::from_bytes(record).is_none();
-            let is_begun = records.first().is_some_and(begins);
-            return if is_begun { Err(unknown()) } else { Ok(None) };
+            return Ok(None);
         };
         // Without a word on it, the server's program ended.
         let stopped = records
@@ -553,7 +547,9 @@ impl Changer {
                 Some(Record::Stopped(why)) => Some(why_not(&why)),
                 _ => None,
             });
-        let (target, change) = of_asked(&state.clone().asked()).ok_or_else(unknown)?;
+        let Some((target, change)) = of_asked(&state.clone().asked()) else {
+            return Ok(None);
+        };
         let cut = |reversible, far: Far| {
             let why = stopped.clone().unwrap_or(Why::Stopped);
             Outcome::CutOff(CutOff {
@@ -584,14 +580,6 @@ impl Changer {
         Ok(Some((target, change, outcome)))
     }
 
-    fn is_over(&self, name: Name) -> Result<bool, Why> {
-        let state = self.state(name)?;
-        Ok(matches!(
-            state,
-            Some(State::Done { .. } | State::NotDone { .. })
-        ))
-    }
-
     /// Every change that the journal has and no one works on, with its outcome.
     pub(crate) fn left_over(&self) -> Result<Vec<(Name, Target, Change, Outcome)>, Why> {
         let journal = self.journal().ok_or(Why::NoJournal)?;
@@ -607,12 +595,8 @@ impl Changer {
             {
                 continue;
             }
-            match self.outcome(name) {
-                Ok(Some((target, change, outcome))) => left.push((name, target, change, outcome)),
-                Ok(None) => {}
-                // One that is over is in no one's way.
-                Err(Why::UnknownChange(_)) if self.is_over(name)? => {}
-                Err(why) => return Err(why),
+            if let Some((target, change, outcome)) = self.outcome(name)? {
+                left.push((name, target, change, outcome));
             }
         }
         Ok(left)
