@@ -432,3 +432,104 @@ async fn the_servers_application_says_what_is_protected_and_how_much_is_held_bac
         Ok(Outcome::NotKnown(Why::NoJournal))
     );
 }
+
+/// Each open conversation is a stream of its opener's, of which an application has only so many for all of its libraries.
+#[test]
+fn neither_side_opens_more_than_eight_conversations_at_once() {
+    let contract = include_str!("../../disks.contract");
+    let mut open = std::collections::HashMap::<&str, u64>::new();
+    let limits = contract
+        .lines()
+        .filter_map(|line| line.strip_prefix("limit ")?.split_once(' '));
+    for (kind, limit) in limits {
+        let kind = format!("kind {kind} = ");
+        let opens = contract
+            .lines()
+            .find_map(|line| line.strip_prefix(&kind)?.split_once(':'));
+        *open.entry(opens.expect("the kind").0).or_default() +=
+            limit.parse::<u64>().expect("a number");
+    }
+    assert_eq!((open["client"], open["server"]), (8, 7));
+    let kinds = contract
+        .lines()
+        .filter(|line| line.starts_with("kind "))
+        .count();
+    assert_eq!(
+        contract
+            .lines()
+            .filter(|line| line.starts_with("limit "))
+            .count(),
+        kinds
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_there_is_no_room_for_waits_and_a_change_can_still_be_stopped() {
+    let pair = Pair::new(40);
+    for (disk, serial) in [("sdb", "S2"), ("sdc", "S3"), ("sdd", "S4")] {
+        pair.computer.disk(disk, 40, "ata1/x");
+        pair.computer
+            .put(&format!("sys/block/{disk}/serial"), serial);
+    }
+    let joined = pair.join().await;
+    let client = &joined.client;
+    let disks = client
+        .list()
+        .await
+        .expect("asked")
+        .whole()
+        .await
+        .expect("listed");
+    let targets: Vec<_> = disks.iter().map(Disk::target).collect();
+    assert_eq!(targets.len(), 4);
+    let image = Change::Image {
+        number: None,
+        length: None,
+        mark: Vec::new(),
+    };
+    let soon = std::time::Duration::from_millis(300);
+
+    // Three changes, one of which has its disk image, and all else that a client can have open.
+    let mut under_way = Vec::new();
+    for target in &targets[..3] {
+        let mut changing = client
+            .make(Name::new(), target, &image)
+            .await
+            .expect("asked");
+        assert_eq!(changing.next().await, Ok(Said::Wants { from: 0 }));
+        under_way.push(changing);
+    }
+    let mut feeding = under_way[0].feed().await.expect("fed");
+    feeding
+        .give(&vec![1; 17 * MIB as usize])
+        .await
+        .expect("taken");
+    let _listing = client.list().await.expect("asked");
+    assert_eq!(client.changes().await.expect("asked").len(), 3);
+    let range = client.range(&targets[3], 1).await;
+    assert_eq!(range, Err(NotAnswered::Refused(Why::NoPart)));
+
+    // A fourth change and a second disk image wait.
+    let name = Name::new();
+    let mut fourth = Box::pin(client.make(name, &targets[3], &image));
+    let (first, others) = under_way.split_at_mut(1);
+    let first = &mut first[0];
+    let mut second = Box::pin(others[0].feed());
+    assert!(tokio::time::timeout(soon, &mut fourth).await.is_err());
+    assert!(tokio::time::timeout(soon, &mut second).await.is_err());
+    assert_eq!(pair.server.under_way().len(), 3);
+
+    // The one that has its disk image is stopped, and they go on.
+    client.stop(first.name()).await.expect("asked");
+    assert!(matches!(first.outcome().await, Ok(Outcome::CutOff(_))));
+    drop(feeding);
+    let mut second = second.await.expect("fed");
+    second
+        .give(&vec![2; 17 * MIB as usize])
+        .await
+        .expect("taken");
+    let mut fourth = fourth.await.expect("asked");
+    assert_eq!(fourth.next().await, Ok(Said::Wants { from: 0 }));
+    client.stop(name).await.expect("asked");
+    assert_eq!(fourth.outcome().await, Ok(Outcome::NotDone(Why::Stopped)));
+}

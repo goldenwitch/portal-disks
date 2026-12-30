@@ -82,8 +82,8 @@ impl<S: Session> Client<S> {
         Self(kinds)
     }
 
-    /// Asks for the server's disks, which it then reads. They come from [`Listing::next`]. Four listings can go on at once, and the
-    /// next waits for one of them to be done with.
+    /// Asks for the server's disks, which it then reads. They come from [`Listing::next`]. One goes on at a time, and the next
+    /// waits until it has ended or is dropped.
     ///
     /// # Errors
     ///

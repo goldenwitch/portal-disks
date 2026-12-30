@@ -120,6 +120,11 @@ fn a_new_part(start: u64, length: u64) -> Change {
   the same name once it can.
 - **An outcome stays in the journal** until the application forgets it. Until then `follow` gives it again.
 - **Dropping a `Changing` doesn't stop the change.** `stop` does, unless it is in its last step.
+- **Three changes can be followed at once** in one session, and one disk image given. `make`, `finish`, `reverse`,
+  `follow` and `feed` wait until there is room, as once one is over or its `Changing` is dropped. A change can always
+  be stopped.
+- **An application's community has room for 8 streams of each side's** for Portal Disks, besides its own and those of
+  other libraries.
 
 ## Write a disk image
 
