@@ -1338,15 +1338,18 @@ impl<'a> Image<'a> {
         }
     }
 
+    /// Where the next byte belongs.
+    fn wanted(&self) -> u64 {
+        self.at + self.came.len() as u64
+    }
+
     /// Waits until a stretch has come, or all of the disk image.
     fn next_stretch(&mut self, from: u64) -> Result<&[u8], Why> {
         if self.at < from {
             self.at = from;
         }
         // It is asked for once, and then comes to its end.
-        self.work
-            .next
-            .store(self.at + self.came.len() as u64, Ordering::Relaxed);
+        self.work.next.store(self.wanted(), Ordering::Relaxed);
         if self.work.wants.borrow().is_none() {
             self.work.wants.send_replace(Some(self.at));
         }
@@ -1354,7 +1357,7 @@ impl<'a> Image<'a> {
             if self.work.is_stopped() {
                 return Err(Why::Stopped);
             }
-            let wanted = self.at + self.came.len() as u64;
+            let wanted = self.wanted();
             self.work.next.store(wanted, Ordering::Relaxed);
             match self.fed.blocking_recv() {
                 // An earlier session's feed can still be giving what this one gives too.
@@ -1375,7 +1378,7 @@ impl<'a> Image<'a> {
                 Some(Fed::All(..) | Fed::Gone(_)) => {}
                 None => return Err(Why::Stopped),
             }
-            let end = self.at + self.came.len() as u64;
+            let end = self.wanted();
             if end > self.room {
                 return Err(Why::NoRoom);
             }

@@ -40,6 +40,8 @@ run)
     export CARGO_INCREMENTAL=1
     place=()
     if [[ -n ${CI-} ]]; then
+        # The tests write some gigabytes to disks that are files, over and over, and a runner's disk is slow.
+        export TMPDIR=/dev/shm
         cargo nextest run --workspace --no-run --cargo-profile mutants
         place=(--in-place)
     fi

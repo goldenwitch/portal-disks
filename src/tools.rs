@@ -413,7 +413,7 @@ fn number_after(said: &[u8], what: &str) -> Option<u64> {
 }
 
 /// A bit for each cluster as a bit for each block. What the clusters don't reach is in use, as the last sector is.
-fn by_blocks(clusters: &[u8], cluster: u64, length: u64) -> InUse {
+pub(crate) fn by_blocks(clusters: &[u8], cluster: u64, length: u64) -> InUse {
     let clusters = InUse::of(clusters.to_vec());
     let blocks = length / BLOCK;
     let mut in_use = InUse::none(length);
@@ -430,7 +430,7 @@ fn by_blocks(clusters: &[u8], cluster: u64, length: u64) -> InUse {
 }
 
 /// Where the contents of a file begin, which `ntfsinfo` lists as a table of stretches under a line with these names.
-fn first_cluster(said: &str) -> Option<u64> {
+pub(crate) fn first_cluster(said: &str) -> Option<u64> {
     let contents = &said[said.find("$DATA (0x80)")?..];
     let mut lines = contents.lines().skip_while(|line| {
         !(line.contains("VCN") && line.contains("LCN") && line.contains("Length"))

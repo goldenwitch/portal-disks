@@ -12,7 +12,7 @@ use crate::Format;
 use crate::bytes::Bytes;
 use crate::engine::{Device, Piece};
 use crate::linux::Opened;
-use crate::tools::{Refused, run};
+use crate::tools::{Refused, by_blocks, first_cluster, run};
 use crate::view::{InUse, View};
 
 static NEVER: AtomicBool = AtomicBool::new(false);
@@ -300,4 +300,77 @@ fn what_an_ext4_filesystem_has_in_use_is_what_it_says() {
         .expect("known");
     let used = count("Block count:") - count("Free blocks:");
     assert_eq!(in_use.bytes(0, 40 * MIB), used * 4096);
+}
+
+#[test]
+fn one_write_over_blocks_of_both_kinds_holds_back_those_in_use() {
+    let disk = Disk::new(4);
+    let mut in_use = InUse::none(3 * MIB);
+    in_use.take(2);
+    in_use.take(3);
+    let view = disk.view((MIB, 3 * MIB), in_use);
+    let file = File::options()
+        .write(true)
+        .open(view.file())
+        .expect("opened");
+    std::os::unix::fs::FileExt::write_all_at(&file, &[7; 6 * 4096], 0).expect("written");
+    drop(file);
+    let blocks = disk.bytes()[MIB as usize..][..7 * 4096]
+        .chunks(4096)
+        .map(|block| block[0])
+        .collect::<Vec<_>>();
+    assert_eq!(blocks, [7, 7, 0xA5, 0xA5, 7, 7, 0xA5]);
+    let held: Vec<_> = view
+        .held()
+        .expect("read")
+        .iter()
+        .map(|piece| (piece.at, piece.new.len()))
+        .collect();
+    assert_eq!(
+        held.iter().map(|(_, length)| length).sum::<usize>(),
+        2 * 4096
+    );
+    assert_eq!(held[0].0, MIB + 2 * 4096);
+}
+
+#[test]
+fn a_tool_that_writes_past_the_end_is_refused_and_where_is_known() {
+    let disk = Disk::new(4);
+    let view = disk.view((MIB, 2 * MIB), InUse::none(2 * MIB));
+    let file = File::options()
+        .write(true)
+        .open(view.file())
+        .expect("opened");
+    std::os::unix::fs::FileExt::write_all_at(&file, &[7; 4096], 2 * MIB).expect_err("refused");
+    let Some(crate::view::Failed::Disk { at, .. }) = view.failed() else {
+        panic!("it isn't known")
+    };
+    assert_eq!(at, 3 * MIB);
+    assert!(disk.bytes().iter().all(|&byte| byte == 0xA5));
+}
+
+#[test]
+fn a_block_is_in_use_if_any_cluster_in_it_is() {
+    let blocks = |clusters: &[u8], cluster: u64, length: u64| {
+        let in_use = by_blocks(clusters, cluster, length);
+        (0..8)
+            .filter(|&block| in_use.has(block))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(blocks(&[0b0010_0010], 4096, 8 * 4096), [1, 5]);
+    // Eight clusters in a block: the last of the first one, and the first of the third.
+    assert_eq!(
+        blocks(&[0b1000_0000, 0, 1, 0, 0, 0, 0, 0], 512, 8 * 4096),
+        [0, 2]
+    );
+    // Two blocks in a cluster.
+    assert_eq!(blocks(&[0b0010], 8192, 8 * 4096), [2, 3]);
+    // What is past the last whole block.
+    assert_eq!(blocks(&[0], 4096, 6 * 4096), [6, 7]);
+}
+
+#[test]
+fn the_first_cluster_is_found_under_the_line_that_names_all_three() {
+    let said = "Dumping attribute $DATA (0x80)\n\tVCN of the last: 9\n\t7\t8\t9\n\tLCN Length\n\t5 6 7\n\tVCN\t\tLCN\t\tLength\n\t0x0\t\t0x1f\t\t0x4\n";
+    assert_eq!(first_cluster(said), Some(31));
 }

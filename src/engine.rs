@@ -642,12 +642,8 @@ impl State {
                 continue;
             }
             state = Some(match (state, record) {
-                // One that comes late, from a session that was lost, changes nothing any more.
-                (Some(over @ (Self::Done { .. } | Self::NotDone { .. })), record)
-                    if !record.is_end() =>
-                {
-                    over
-                }
+                // Once it is over, it stays so. One that comes late, from a session that was lost, changes nothing.
+                (Some(over @ (Self::Done { .. } | Self::NotDone { .. })), _) => over,
                 // The first one can have been added twice, if the journal's answer was lost.
                 (None | Some(Self::Begun { .. }), Record::Begun(asked)) => Self::Begun { asked },
                 (

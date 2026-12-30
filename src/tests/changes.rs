@@ -2,7 +2,7 @@
 //! Whole changes, on disks that are files of a computer that is made up, with a journal in a folder.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::{fs, io};
 
@@ -52,12 +52,36 @@ impl Journal for Cut {
     }
 }
 
+/// A journal that counts how often it was asked what it has of a change.
+struct Looked {
+    journal: FolderJournal,
+    looks: AtomicUsize,
+}
+
+impl Journal for Looked {
+    fn changes(&self) -> io::Result<Vec<Name>> {
+        self.journal.changes()
+    }
+    fn records(&self, change: Name) -> io::Result<Vec<Vec<u8>>> {
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        self.journal.records(change)
+    }
+    fn add(&self, change: Name, record: &[u8]) -> io::Result<()> {
+        self.journal.add(change, record)
+    }
+    fn erase(&self, change: Name) -> io::Result<()> {
+        self.journal.erase(change)
+    }
+}
+
 /// A computer with a disk, and what changes it.
 struct Bench {
     computer: Computer,
     disk: PathBuf,
     /// In a folder that is on a disk, as the journal wants.
     kept: tempfile::TempDir,
+    /// What the tests themselves write, which can be in memory.
+    scratch: tempfile::TempDir,
     changer: Arc<Changer>,
     journal: Arc<Cut>,
 }
@@ -92,6 +116,7 @@ impl Bench {
             computer,
             disk,
             kept,
+            scratch: tempfile::tempdir().expect("a folder"),
             changer,
             journal,
         }
@@ -157,7 +182,7 @@ impl Bench {
 
     /// Whether each filesystem of a part is whole, with the file `a` in it.
     fn has_file(&self, kind: Format, (start, length): (u64, u64)) -> bool {
-        let part = self.kept.path().join("part");
+        let part = self.scratch.path().join("part");
         fs::write(
             &part,
             &self.image()[start as usize..(start + length) as usize],
@@ -382,7 +407,10 @@ async fn a_part_is_made_smaller_and_larger_with_what_is_on_it() {
             assert_eq!(bench.make(larger).await, DONE);
             verified(&bench.disk);
             assert!(bench.has_file(format, (2 * MIB, 90 * MIB)));
-            let size = tool("dumpe2fs", &["-h", text(&bench.kept.path().join("part"))]);
+            let size = tool(
+                "dumpe2fs",
+                &["-h", text(&bench.scratch.path().join("part"))],
+            );
             assert!(
                 String::from_utf8_lossy(&size.stdout).contains("Block count:              23040")
             );
@@ -465,7 +493,7 @@ async fn formatting_leaves_nothing_of_what_was_there() {
         let after = bench.image();
         assert!(before[..2 * MIB as usize] == after[..2 * MIB as usize]);
         assert!(before[42 * MIB as usize..] == after[42 * MIB as usize..]);
-        let part = bench.kept.path().join("part");
+        let part = bench.scratch.path().join("part");
         fs::write(&part, &after[2 * MIB as usize..42 * MIB as usize]).expect("written");
         let check: &[&str] = match format {
             Format::Ntfs => &["ntfsresize", "-i"],
@@ -786,8 +814,8 @@ async fn a_windows_that_is_asleep_keeps_its_disk_until_its_sleep_is_discarded() 
     assert_eq!(bench.make(make(2, 60, None)).await, DONE);
     put_file(Format::Ntfs, &bench.disk, 2 * MIB, 60);
     let (part, sleep) = (
-        bench.kept.path().join("part"),
-        bench.kept.path().join("sleep"),
+        bench.scratch.path().join("part"),
+        bench.scratch.path().join("sleep"),
     );
     fs::write(&part, &bench.image()[2 * MIB as usize..62 * MIB as usize]).expect("written");
     fs::write(&sleep, [&b"hibr"[..], &[7; 100_000]].concat()).expect("written");
@@ -1058,7 +1086,7 @@ async fn a_filesystem_that_was_not_closed_is_mended_first() {
     assert_eq!(bench.make(make(2, 60, None)).await, DONE);
     put_file(Format::Ext4, &bench.disk, 2 * MIB, 60);
     // Its state says that it is still in use.
-    let part = bench.kept.path().join("part");
+    let part = bench.scratch.path().join("part");
     fs::write(&part, &bench.image()[2 * MIB as usize..62 * MIB as usize]).expect("written");
     assert!(
         tool("debugfs", &["-w", "-R", "ssv state 0", text(&part)])
@@ -1176,10 +1204,17 @@ async fn a_change_waits_for_the_journal_that_it_was_begun_in() {
     while !bench.journal.waited.load(Ordering::SeqCst) {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    let other = FolderJournal::at(bench.kept.path().join("other")).expect("a journal");
-    bench.changer.attach(Some(Arc::new(other)));
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert!(work.outcome.borrow().is_none());
+    let other = Arc::new(Looked {
+        journal: FolderJournal::at(bench.kept.path().join("other")).expect("a journal"),
+        looks: AtomicUsize::new(0),
+    });
+    bench.changer.attach(Some(other.clone()));
+    // It looks there for what it has told so far, finds nothing, and tells it nothing.
+    while other.looks.load(Ordering::SeqCst) < 2 {
+        assert!(work.outcome.borrow().is_none());
+        assert_eq!(other.changes().expect("read"), []);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     assert!(bench.image()[..MIB as usize].iter().all(|&byte| byte == 0));
     *bench.journal.left.lock().expect("unpoisoned") = None;
     bench.changer.attach(Some(bench.journal.clone()));
@@ -1744,4 +1779,21 @@ async fn a_new_part_is_empty_to_its_very_end() {
             .all(|&is| is == byte)
     };
     assert!(is(9, 7) && is(10, 0) && is(29, 0) && is(30, 7));
+}
+
+#[tokio::test]
+async fn a_disk_image_with_something_missing_in_it_is_not_written() {
+    let image = system(45);
+    let bench = Bench::new(80);
+    let before = bench.image();
+    let whole = Change::Image {
+        number: None,
+        length: None,
+        mark: Vec::new(),
+    };
+    let (_, work, sender) = bench.start(whole).await;
+    feed(&sender, &image[..300_000]).await;
+    feed_from(&sender, 300_001, &image[300_001..]).await;
+    assert_eq!(ended(&work).await, Outcome::NotDone(Why::OtherImage));
+    assert!(bench.image() == before);
 }
