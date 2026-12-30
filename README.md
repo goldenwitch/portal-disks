@@ -1,27 +1,29 @@
 # Portal Disks
 
-A Rust library for seeing and changing another computer's disks: their partitions, the filesystems on them, and disk
-images. The two computers connect through [Portal](https://github.com/goldenwitch/portal), so the other one needs no
-public address. It is made for applications that connect two computers for their own reasons, such as one that rescues a
-computer that won't start.
+A Rust library for seeing and changing the disks of another computer: the partitions, the filesystems on them, and disk
+images. The two computers connect through [Portal](https://github.com/goldenwitch/portal), so the computer with the
+disks needs no public address. Portal Disks is made for applications that connect two computers for reasons of their
+own, such as rescuing a computer that won't start.
 
 > [!WARNING]
-> Portal Disks writes to disks as root, and a change that goes wrong can destroy everything on a disk. Have what
-> matters elsewhere before you change one.
+> Portal Disks writes to disks as root, and a change that goes wrong can destroy everything on a disk. Before you
+> change a disk, copy what matters on it to somewhere else.
 
-## What it does
+## What the library does
 
-- **[See the disks](docs/see-the-disks.md):** their partitions, what is on them, how much is free, and what has them in
-  use.
-- **[Change the disks](docs/change-the-disks.md):** make, delete and format partitions, resize those with NTFS or ext,
-  give a disk an empty table, and write a disk image. A change that was cut off can be finished, and some can be
-  reversed.
+- **[See the disks](docs/see-the-disks.md):** the partitions of each disk, what is on each partition, how much of the
+  disk is in no partition, and what is using the disk.
+- **[Change the disks](docs/change-the-disks.md):** make, delete and format partitions, resize partitions that hold NTFS
+  or ext, give a disk an empty partition table, and write a disk image. A change that was cut off can be finished, and
+  some kinds of change can be reversed instead.
 
-The computer with the disks runs Linux, and the program there is root. The other runs Linux or Windows.
+The computer with the disks runs Linux, and the part of the application on that computer runs as root. The computer that
+asks for the changes runs Linux or Windows.
 
-Whoever is at the other side can change any disk that isn't in use, but for those that the application
-[protects](docs/change-the-disks.md#set-up-the-server). What was on a deleted partition or an emptied disk can still be
-recovered from it.
+Whoever is at the computer that asks can change every disk that isn't in use on the computer with the disks, except the
+disks and partitions that the application [protects](docs/change-the-disks.md#set-up-the-server). Deleting a partition,
+or giving a disk an empty partition table, doesn't erase the old data: most of it stays on the disk, where a data
+recovery program can find it.
 
 ## Try it
 
@@ -33,31 +35,34 @@ cd portal-disks
 cargo test
 ```
 
-The tests change disks that are files or in memory. On Linux they keep journals in the clone, so it has to be on a disk:
-a folder in memory, or in a container's own layer, is refused.
+The tests change stand-ins for disks, which are files or in memory, and leave your computer's own disks alone. On Linux,
+the tests keep records in the clone. Clone to a folder that is kept on a disk, since the tests fail in a folder that is
+in memory or in a container's own layer.
 
-To use the library in an application of your own, start from [See the disks](docs/see-the-disks.md#set-up). To change a
-disk that is a file, use [`Server::with_loops`](docs/change-the-disks.md).
+To use the library in an application of your own, start from [See the disks](docs/see-the-disks.md#set-up). To try
+changes on a file in place of a disk, use [`Server::with_loops`](docs/change-the-disks.md#write-a-disk-image).
 
 ## Design
 
-[`design`](design) says what the library is to do, and is ahead of what it can:
+[`docs`](docs) says how to do what the library does. [`design`](design) says what the library is designed to do:
 
-- [The journeys](design/README.md): what people do with it, and how to tell that it worked.
+- [The journeys](design/README.md): what people do with the library, and how they can tell that a journey worked.
 - [How it works](design/how-it-works.md): listings, changes, the journal and the rules.
-- [What becomes of a change](design/changes.md): its states, charted, and what is there after it was cut off.
-- [Walkthroughs](design/walkthroughs.md): what happens, step by step, in each thing that a person does.
+- [What becomes of a change](design/changes.md): the states of a change, charted, and what is on the disk after a change
+  was cut off.
+- [Walkthroughs](design/walkthroughs.md): what happens, step by step, in each action.
 - [Vocabulary](design/vocabulary.md)
 
 ## Ask, or report a problem
 
-[Open an issue](https://github.com/goldenwitch/portal-disks/issues). For a weakness that someone could use against
-others, [report it privately](https://github.com/goldenwitch/portal-disks/security/advisories/new).
+[Open an issue](https://github.com/goldenwitch/portal-disks/issues) to ask a question or report a problem. Report a
+weakness that someone could use against others
+[privately](https://github.com/goldenwitch/portal-disks/security/advisories/new).
 
 ## Develop it
 
 You need the current stable Rust. On Linux the tests also need `dosfstools`, `e2fsprogs`, `fdisk`, `fuse3`, `gdisk`,
-`ntfs-3g` and `util-linux`, and to be allowed to use FUSE. One needs root and a loop device: `cargo test --lib --
+`ntfs-3g` and `util-linux`, and to be allowed to use FUSE. One test needs root and a loop device: `cargo test --lib --
 --ignored`.
 
 ```sh
@@ -69,10 +74,11 @@ python3 model/change.py
 ci/spdx.sh
 ```
 
-`bench/linux.py` boots virtual machines, changes their disks, and stops some dead in the middle of a change. It says what it needs.
+CI runs these commands on Linux and Windows. For the lines that a pull request changes, CI also runs
+[cargo-mutants](https://mutants.rs), which breaks the library in small ways. Each break has to make a test fail.
 
-CI runs these on Linux and Windows. For the lines that a pull request changes, it also runs
-[cargo-mutants](https://mutants.rs), which breaks the library in small ways, each of which has to make a test fail.
+`bench/linux.py` boots virtual machines, changes their disks, and cuts the power of some of the machines in the middle
+of a change. The top of the script lists what it needs.
 
 ## Licensing
 
