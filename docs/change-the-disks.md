@@ -72,10 +72,17 @@ A folder is for one server. Two servers' changes in one would be taken for those
 use contracts_behaviors::Session;
 use portal_disks::{Change, Client, Disk, Format, Name, NotAnswered, Outcome, Said};
 
-async fn make_room<S: Session>(client: &Client<S>, disk: &Disk, number: u64) -> Result<(), NotAnswered> {
+/// Makes a part `length` bytes long, or as near to that as it can be.
+async fn resize<S: Session>(
+    client: &Client<S>,
+    disk: &Disk,
+    number: u64,
+    length: u64,
+) -> Result<(), NotAnswered> {
     let target = disk.target();
-    let (least, _) = client.range(&target, number).await?;
-    let change = Change::Resize { number, length: least };
+    // At its least, the filesystem would have no room left for more files.
+    let (least, most) = client.range(&target, number).await?;
+    let change = Change::Resize { number, length: length.clamp(least, most) };
     if let Err(why) = disk.allows(&change) {
         println!("It can't be done: {why}");
         return Ok(());
@@ -172,6 +179,8 @@ async fn write<S: Session>(
 - **Nothing is erased** until the first 16 MiB have come, or all of a shorter one.
 - **`Wants` comes once.** An application that shows how far it is gives the bytes in a task of its own, and calls
   `next` meanwhile.
+- **Nothing is wiped.** Most of what a change erases stays on the disk until something else is written there, and a
+  tool can recover it.
 - **`format: None`** empties a part, and puts no filesystem on it. For a whole disk, it is the only one: that gives
   the disk an empty table, and a filesystem goes on a part.
 - **To try it on a file,** `losetup --find --show --partscan` makes a disk of one, and `Server::with_loops` lists
@@ -193,10 +202,14 @@ async fn go_on<S: Session>(client: &Client<S>, finish: bool) -> Result<(), NotAn
             Is::CutOff(_) if matches!(known.change, Change::Image { .. }) => {}
             Is::CutOff(cut) => {
                 println!("{} was cut off: {}", known.target.serial(), cut.why);
-                let mut changing = if finish || !cut.reversible {
+                let mut changing = if finish {
                     client.finish(known.name).await?
-                } else {
+                } else if cut.reversible {
                     client.reverse(known.name).await?
+                } else {
+                    // The disk stays as it is, half changed, until the person decides.
+                    println!("It can only be finished.");
+                    continue;
                 };
                 println!("{:?}", changing.outcome().await?);
             }
@@ -210,7 +223,8 @@ async fn go_on<S: Session>(client: &Client<S>, finish: bool) -> Result<(), NotAn
 
 - **A disk with a change that was cut off** isn't changed otherwise until that is finished, reversed or forgotten.
 - **A disk image** is wanted from where it stopped. The application makes sure that it is still the same one, by the
-  `mark` that it gave with it.
+  `mark` that it gave with it. With another one, `finish` leaves a mix of the two and says `Done`. `finish_the_same`
+  wants it from its start, and finds that out.
 - **One that is reversed** has the outcome `NotDone(Stopped)`: the disk has what it had.
 
 ## Restart the server

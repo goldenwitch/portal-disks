@@ -2471,7 +2471,7 @@ async fn a_range_that_no_one_waits_for_is_waited_out() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(work.outcome.borrow().is_none());
     work.stop();
-    assert!(matches!(ended(&work).await, Outcome::NotDone(_)));
+    assert_eq!(ended(&work).await, Outcome::NotDone(Why::Stopped));
     // And it goes on once the part is let go of.
     let (_, work, _feed) = bench.start(erase()).await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -2479,4 +2479,63 @@ async fn a_range_that_no_one_waits_for_is_waited_out() {
     claims.is_taken.store(false, Ordering::SeqCst);
     drop(ranging);
     assert_eq!(ended(&work).await, DONE);
+}
+
+/// A journal that can be read so many times more, and then is gone.
+struct Fading {
+    journal: Arc<Cut>,
+    reads: AtomicUsize,
+}
+
+impl Journal for Fading {
+    fn changes(&self) -> io::Result<Vec<Name>> {
+        self.journal.changes()
+    }
+    fn records(&self, change: Name) -> io::Result<Vec<Vec<u8>>> {
+        let left = self
+            .reads
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
+        left.map_err(|_| io::Error::other("out of reach"))?;
+        self.journal.records(change)
+    }
+    fn add(&self, _: Name, _: &[u8]) -> io::Result<()> {
+        Err(io::Error::other("out of reach"))
+    }
+    fn erase(&self, change: Name) -> io::Result<()> {
+        self.journal.erase(change)
+    }
+}
+
+#[tokio::test]
+async fn whether_a_change_can_be_reversed_is_said_without_the_journal_too() {
+    let mounted = Why::InUse(Use::Mounted("/mnt".to_owned()));
+    for (way, why, reversible) in [
+        (Way::Finish, mounted, true),
+        (Way::Reverse, Why::NotReversible, false),
+    ] {
+        let mut bench = Bench::new(60);
+        assert_eq!(bench.make(make(2, 5, None)).await, DONE);
+        let before = bench.image();
+        let name = bench.cut_after(2, make(10, 40, None)).await;
+        // The first half of the table has the part, and the second doesn't yet.
+        write(&bench.disk, 59 * MIB, &before[59 * MIB as usize..]);
+        bench.computer.part("sda", "sda2", 10 * MIB, "8:2");
+        bench.computer.put(
+            "proc/self/mountinfo",
+            "1 1 8:2 / /mnt rw - ext4 /dev/sda2 rw\n",
+        );
+        // It is read as the change is gone on with, and once more before that is begun.
+        bench.changer.attach(Some(Arc::new(Fading {
+            journal: bench.journal.clone(),
+            reads: AtomicUsize::new(2),
+        })));
+        let work = bench.changer.go_on(name, way, false).expect("goes on");
+        work.stop();
+        let Outcome::CutOff(cut) = ended(&work).await else {
+            panic!("it went on")
+        };
+        assert_eq!((cut.why, cut.reversible), (why, reversible));
+    }
 }

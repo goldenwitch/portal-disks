@@ -769,7 +769,9 @@ impl Changer {
         if self.closing.load(Ordering::Relaxed) {
             return Outcome::NotDone(Why::Stopped);
         }
-        self.wait_for_ranges(work);
+        if let Err(why) = self.wait_for_ranges(work) {
+            return Outcome::NotDone(why);
+        }
         let Work { target, change, .. } = work;
         let went = self.find(target).and_then(|found| {
             if found.listed.etag != target.etag {
@@ -1232,7 +1234,7 @@ impl Changer {
     }
 
     fn resume(&self, name: Name, work: &Work, state: State, way: Way) -> Result<Outcome, Why> {
-        self.wait_for_ranges(work);
+        self.wait_for_ranges(work)?;
         let found = self.find(&work.target)?;
         self.is_protected(&found.listed, &work.change)?;
         let whole = matches!(
@@ -1337,11 +1339,15 @@ impl Changer {
     }
 
     /// Waits until each range on the same disk that no one waits for any more has let go of its part, which takes a moment.
-    fn wait_for_ranges(&self, work: &Work) {
+    fn wait_for_ranges(&self, work: &Work) -> Result<(), Why> {
         let is_left = |range: &Arc<Work>| range.is_stopped() && range.target.is_same(&work.target);
-        while !work.is_stopped() && self.ranges().iter().any(is_left) {
+        while self.ranges().iter().any(is_left) {
+            if work.is_stopped() {
+                return Err(Why::Stopped);
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
+        Ok(())
     }
 
     /// Has `work` known as a range that is worked out, until what this gives is dropped.
@@ -1360,7 +1366,7 @@ impl Changer {
     pub(crate) fn range(&self, work: &Arc<Work>) -> Result<(u64, u64), Why> {
         // It is known as a range until it has let go of the part.
         let _ranged = self.ranging(work);
-        self.wait_for_ranges(work);
+        self.wait_for_ranges(work)?;
         let (target, number) = (&work.target, number_of(&work.change).ok_or(Why::NoPart)?);
         let found = self.find(target)?;
         if found.listed.etag != target.etag {

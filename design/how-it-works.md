@@ -49,7 +49,7 @@ The client asks for one **change** at a time to a disk. It is one of these:
 | Delete a part | Makes its space free. | What is on the part |
 | Resize a part | Moves the part's end, and fits the filesystem on it to that size. | Nothing |
 | Format a part | Puts an empty filesystem on it. | What is on the part |
-| Format a disk | Gives it an empty table. | Everything on the disk |
+| Format a disk | Gives it an empty table. | Everything on the disk, for its systems. It isn't wiped. |
 | Write a disk image | Writes it to a part or a whole disk, and checks it. | What is on the part, or everything on the disk |
 | Mend a filesystem | Brings an ext4 filesystem that wasn't closed properly in order, as Linux does at a start. | Nothing |
 | Discard a sleep | Discards the memory that a sleeping system left on a part. | Unsaved work in that system, and possibly files that were saved shortly before it went to sleep |
@@ -57,6 +57,8 @@ The client asks for one **change** at a time to a disk. It is one of these:
 - The library knows from the listing what a change erases, so the client's application can say it before it asks for
   the change.
 - NTFS and ext4 filesystems can be resized, and those and FAT be made.
+- Nothing is wiped. What a change erases is no longer found by a system, but most of it stays on the disk until
+  something else is written there, and a tool can recover it.
 - Tables are GPT. A disk with an MBR table is listed with its parts. A part of it can be formatted or have a disk
   image written to it, and its table can only be replaced, by formatting the disk or writing a disk image to it.
 - A part keeps its number and the identifiers that the table has for it when it is resized or formatted, and when
@@ -189,8 +191,8 @@ application that asked for it has had the outcome. No change is made without one
   last step. The outcome says how far it had come, and what stopped it. An error of the disk is told apart from every
   other.
 
-The journal erases its record once the application has had an outcome of *done* or *not done*. One that was cut off
-stays, until it is:
+The application has the journal erase its record once it has had an outcome of *done* or *not done*. One that was cut
+off stays, until it is:
 
 - **finished:** the last step is done again, the part is formatted again, or the disk image goes on
 - **reversed,** if it was one that is prepared first: the server puts back what was in those blocks, unless [the
