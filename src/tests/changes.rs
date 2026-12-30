@@ -2857,6 +2857,17 @@ async fn a_change_of_another_version_is_not_passed_over() {
         bench.journal.add(name, record).expect("added");
     }
     assert_eq!(bench.changer.left_over().expect("read").len(), 0);
+    // And it isn't made again, as if there were none.
+    let before = bench.image();
+    let target = bench.disk().await.target();
+    let again = bench
+        .changer
+        .begin(name, target, format(Some(1), Some(Format::Ext4)));
+    assert_eq!(
+        ended(&again.expect("asked")).await,
+        Outcome::NotKnown(unknown())
+    );
+    assert!(bench.image() == before && bench.journal.records(name).expect("read") == over);
     // The person can give it up. A record that comes after that says nothing.
     bench.changer.forget(name).expect("forgotten");
     bench.journal.add(name, &records[1]).expect("added");

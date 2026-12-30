@@ -550,11 +550,7 @@ impl Changer {
                 Some(Record::Stopped(why)) => Some(why_not(&why)),
                 _ => None,
             });
-        let Some((target, change)) = of_asked(&state.clone().asked()) else {
-            // One that is over keeps nothing from being changed.
-            let is_over = matches!(state, State::Done { .. } | State::NotDone { .. });
-            return if is_over { Ok(None) } else { Err(unknown()) };
-        };
+        let (target, change) = of_asked(&state.clone().asked()).ok_or_else(unknown)?;
         let cut = |reversible, far: Far| {
             let why = stopped.clone().unwrap_or(Why::Stopped);
             Outcome::CutOff(CutOff {
@@ -600,8 +596,16 @@ impl Changer {
             {
                 continue;
             }
-            if let Some((target, change, outcome)) = self.outcome(name)? {
-                left.push((name, target, change, outcome));
+            match self.outcome(name) {
+                Ok(Some((target, change, outcome))) => left.push((name, target, change, outcome)),
+                Ok(None) => {}
+                Err(why) => {
+                    // One that this version doesn't know, and that is over, is in no one's way.
+                    let state = self.state(name)?;
+                    if !matches!(state, Some(State::Done { .. } | State::NotDone { .. })) {
+                        return Err(why);
+                    }
+                }
             }
         }
         Ok(left)
