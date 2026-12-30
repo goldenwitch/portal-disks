@@ -355,7 +355,7 @@ pub enum Why {
     Missized,
     /// The server doesn't have this tool.
     Missing(String),
-    /// The filesystem is damaged, or its tool failed, and what it said.
+    /// The filesystem is damaged, its tool failed, or the server can't tell which disks it has, and what was said of it.
     Tool(String),
 }
 

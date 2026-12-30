@@ -119,7 +119,8 @@ pub struct Server {
 }
 
 impl Server {
-    /// The computer that this program runs on. It needs root, to read the disks. Without Linux, a listing and each change fail, and say why.
+    /// The computer that this program runs on. It needs root, to read the disks. Without Linux, a listing fails and says why, and no disk
+    /// can be changed.
     #[must_use]
     pub fn new() -> Self {
         #[cfg(target_os = "linux")]

@@ -6,8 +6,8 @@ says how an application gives them that, and what the library does on each compu
 vocabulary](../design/vocabulary.md) defines the words.
 
 The server runs Linux, and the program has to be root there. The client can run Windows or Linux. A server's program
-is built and runs on Windows too, where a listing and each change fail and say that they need Linux. Nothing is
-written to a disk.
+is built and runs on Windows too, where a listing fails and says that it needs Linux, and no disk can be changed.
+Nothing is written to a disk.
 
 ## Set up
 
