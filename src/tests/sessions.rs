@@ -519,10 +519,8 @@ async fn what_there_is_no_room_for_waits_and_a_change_can_still_be_stopped() {
     assert!(tokio::time::timeout(soon, &mut second).await.is_err());
     assert_eq!(pair.server.under_way().len(), 3);
 
-    // The one that has its disk image is stopped, and they go on.
+    // The one that has its disk image is stopped, and they go on, though no one looks at what became of it.
     client.stop(first.name()).await.expect("asked");
-    assert!(matches!(first.outcome().await, Ok(Outcome::CutOff(_))));
-    drop(feeding);
     let mut second = second.await.expect("fed");
     second
         .give(&vec![2; 17 * MIB as usize])
@@ -532,4 +530,78 @@ async fn what_there_is_no_room_for_waits_and_a_change_can_still_be_stopped() {
     assert_eq!(fourth.next().await, Ok(Said::Wants { from: 0 }));
     client.stop(name).await.expect("asked");
     assert_eq!(fourth.outcome().await, Ok(Outcome::NotDone(Why::Stopped)));
+    assert!(feeding.give(&[1]).await.is_err());
+    assert!(matches!(first.outcome().await, Ok(Outcome::CutOff(_))));
+    // It says so again.
+    assert!(matches!(first.outcome().await, Ok(Outcome::CutOff(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_that_are_over_make_room_before_anyone_looks() {
+    let pair = Pair::new(40);
+    let joined = pair.join().await;
+    let mut unread = Vec::new();
+    for n in 0..6 {
+        let target = joined.disk().await.target();
+        let change = make(1 + 2 * n, 1, None);
+        unread.push(
+            joined
+                .client
+                .make(Name::new(), &target, &change)
+                .await
+                .expect("asked"),
+        );
+        let name = unread[n as usize].name();
+        let is_over = |known: &crate::Known| known.name == name && known.is == Is::Over;
+        while !joined
+            .client
+            .changes()
+            .await
+            .expect("asked")
+            .iter()
+            .any(is_over)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+    for mut changing in unread {
+        assert_eq!(changing.outcome().await, Ok(DONE));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_range_that_is_no_longer_waited_for_makes_room_for_another() {
+    let pair = Pair::new(40);
+    let sides = sides_as(&disks::contract(), disks::client::SIDE).await;
+    let (client, serving, _session) = sides.expect("both sides");
+    let client = Client::<Memory>::bindings(None)
+        .run(client)
+        .expect("the client");
+    // The first is never answered.
+    let asked = std::sync::atomic::AtomicBool::new(false);
+    let mut bindings = pair.server.bindings();
+    bindings.range = disks::range::Server::new(disks::range::ServerSources {
+        context: |_| (),
+        ranging: move |_, _: disks::Range| {
+            let is_first = !asked.swap(true, std::sync::atomic::Ordering::SeqCst);
+            contracts_behaviors::typed::stock::once(async move {
+                if is_first {
+                    std::future::pending::<()>().await;
+                }
+                disks::Between { least: 1, most: 2 }.into()
+            })
+        },
+    });
+    let _serving = bindings.run(serving).expect("the server");
+    let client = Client::new(client.kinds());
+    let target = crate::Target {
+        model: String::new(),
+        serial: String::new(),
+        length: MIB,
+        etag: crate::Etag([0; 32]),
+    };
+    let soon = std::time::Duration::from_millis(300);
+    let first = tokio::time::timeout(soon, client.range(&target, 1)).await;
+    assert!(first.is_err());
+    assert_eq!(client.range(&target, 1).await, Ok((1, 2)));
 }
