@@ -22,7 +22,7 @@ use crate::server::{Computer, listed, words};
 use crate::serving::channel;
 use crate::tools::Refused;
 use crate::view::{BLOCK, Failed, InUse, View};
-use crate::{Format, holds};
+use crate::{Format, holds, table};
 
 const MIB: u64 = 1 << 20;
 
@@ -653,6 +653,19 @@ impl Changer {
         let Found { listed, .. } = found;
         listed.allows(change)?;
         self.is_protected(listed, change)?;
+        if let Some(part) = number_of(change).and_then(|number| listed.part(number)) {
+            let place = (part.start, part.length);
+            let is_apart = table::is_apart(&*found.disk, listed.sector, place);
+            if !is_apart.map_err(|error| disk_failed(&error))? {
+                return Err(Why::OddTable);
+            }
+        }
+        let folder = self.journal().and_then(|journal| journal.folder());
+        if folder.is_some_and(|folder| self.computer.has(&found.name, &folder)) {
+            return Err(Why::Journal(
+                "it is on the disk that is to be changed".to_owned(),
+            ));
+        }
 
         let left = self.left_over()?.into_iter();
         let cut = |(_, target, _, outcome): (Name, Target, Change, Outcome)| {
@@ -912,6 +925,10 @@ impl Changer {
             .ok_or(Why::OddTable)?;
         Ok(Step {
             halves: Some(halves),
+            first_was_whole: matches!(
+                table::half(&*found.disk, found.listed.sector, 1),
+                Ok(Some(_))
+            ),
             ..Step::default()
         })
     }
@@ -1023,7 +1040,8 @@ impl Changer {
         {
             return Err(Why::Changed);
         }
-        step.halves = self.halves(found, &after)?.halves;
+        let table = self.halves(found, &after)?;
+        (step.halves, step.first_was_whole) = (table.halves, table.first_was_whole);
         Ok(step)
     }
 
@@ -1076,8 +1094,17 @@ impl Changer {
 
     /// Writes over a part or a disk, from the start or from where it was cut off.
     fn erase(&self, name: Name, work: &Work, found: &Found, far: Option<Far>) -> Result<(), End> {
+        // One that was begun stays cut off, whatever keeps it from going on.
+        let begun_before = far.is_some();
+        let not = |why| {
+            if begun_before {
+                End::Cut(why)
+            } else {
+                End::Not(why)
+            }
+        };
         let part = number_of(&work.change)
-            .map(|number| found.listed.part(number).ok_or(Why::NoPart))
+            .map(|number| found.listed.part(number).ok_or(not(Why::NoPart)))
             .transpose()?;
         let (from, length) =
             part.map_or((0, found.listed.length), |part| (part.start, part.length));
@@ -1094,22 +1121,13 @@ impl Changer {
         };
         // Nothing is erased before it is known that a computer could start from it here.
         let safe = far.as_ref().map_or(0, |far| far.safe);
-        // One that was begun stays cut off, whatever keeps it from going on.
-        let begun_before = far.is_some();
-        let not = |why| {
-            if begun_before {
-                End::Cut(why)
-            } else {
-                End::Not(why)
-            }
-        };
         if let (Some(image), Some(far), true) = (&mut image, &far, work.checks) {
             image.compare(far).map_err(not)?;
         }
         if let Some(image) = &mut image {
             let first = image.next_stretch(safe).map_err(not)?;
             if safe == 0 && part.is_none() && holds::is_missized(first, found.listed.sector) {
-                return Err(Why::Missized.into());
+                return Err(not(Why::Missized));
             }
         }
         if let (
@@ -1225,6 +1243,18 @@ impl Changer {
         };
         if self.is_busy(name, &found.listed) {
             return Err(Why::Busy);
+        }
+        if let State::Ready { step, .. } = &state {
+            // After a program has ended, the system can give back what the disk doesn't have yet.
+            found.disk.keep().map_err(|error| disk_failed(&error))?;
+            if step.is_complete(&*found.disk, name) {
+                return Ok(self.over(name, work, &found, Ok(())));
+            }
+            // A part that is made can have files on it as soon as the system sees it.
+            let is_made = matches!(work.change, Change::Make { .. });
+            if way == Way::Reverse && is_made && step.is_shown(&*found.disk) {
+                return Err(Why::NotReversible);
+            }
         }
         let mut uses: Vec<_> = found
             .listed

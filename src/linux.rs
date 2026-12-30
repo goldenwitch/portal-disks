@@ -6,7 +6,7 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -100,6 +100,23 @@ impl Linux {
             uses: self.uses(name, &of(""), users),
             parts: parts.collect(),
         }
+    }
+
+    /// Whether the device whose files are in `at` is a disk, a part of it, or built on either.
+    fn is_under(&self, at: &str, disk: &str) -> bool {
+        let Ok(device) = fs::canonicalize(self.path(at)) else {
+            return false;
+        };
+        let mut names = device
+            .iter()
+            .rev()
+            .take(2)
+            .map(|name| name.to_string_lossy());
+        names.any(|name| name == disk)
+            || self::names(&device.join("slaves"))
+                .unwrap_or_default()
+                .iter()
+                .any(|below| self.is_under(&format!("sys/class/block/{below}"), disk))
     }
 
     /// The serial, from where each kind of disk has it.
@@ -393,6 +410,26 @@ impl Computer for Linux {
             .custom_flags(EXCLUSIVE)
             .open(device)?;
         Ok(Box::new(claimed))
+    }
+
+    fn has(&self, name: &str, folder: &Path) -> bool {
+        let of = |folder: &Path| fs::metadata(folder).ok().map(|about| about.dev());
+        let Some(device) = of(folder) else {
+            return false;
+        };
+        // Some filesystems have numbers that are no device's, and are known by where they are mounted.
+        let known = self.known(name, &self.users());
+        let mut uses = known
+            .uses
+            .iter()
+            .chain(known.parts.iter().flat_map(|part| &part.uses));
+        let is_mounted = |by: &Use| matches!(by, Use::Mounted(at) if of(&self.path(at.trim_start_matches('/'))) == Some(device));
+        let numbers = format!(
+            "{}:{}",
+            rustix::fs::major(device),
+            rustix::fs::minor(device)
+        );
+        uses.any(is_mounted) || self.is_under(&format!("sys/dev/block/{numbers}"), name)
     }
 
     fn take_up(&self, name: &str) -> bool {

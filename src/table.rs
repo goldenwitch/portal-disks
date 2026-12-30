@@ -231,3 +231,42 @@ pub(crate) fn free(parts: &[Entry], length: u64) -> Vec<(u64, u64)> {
     }
     free
 }
+
+/// A disk of which one place reads as something else, which no table has.
+struct Without<'a> {
+    disk: &'a dyn Bytes,
+    from: u64,
+    end: u64,
+}
+
+impl Bytes for Without<'_> {
+    fn length(&self) -> u64 {
+        self.disk.length()
+    }
+
+    fn read_at(&self, into: &mut [u8], at: u64) -> io::Result<()> {
+        self.disk.read_at(into, at)?;
+        let end = at + into.len() as u64;
+        let (first, last) = (self.from.clamp(at, end), self.end.clamp(at, end));
+        into[(first - at) as usize..(last - at) as usize].fill(0xA5);
+        Ok(())
+    }
+}
+
+/// Whether a part has none of the table, which is then the same whatever is written to the part.
+pub(crate) fn is_apart(
+    disk: &dyn Bytes,
+    sector: u64,
+    (start, length): (u64, u64),
+) -> io::Result<bool> {
+    let without = Without {
+        disk,
+        from: start,
+        end: start.saturating_add(length),
+    };
+    // Either half of a GPT is read where the other isn't whole, and both count.
+    let halves = |disk: &dyn Bytes| {
+        [1, disk.length() / sector - 1].map(|at| half(disk, sector, at).unwrap_or_default())
+    };
+    Ok(read(disk, sector)? == read(&without, sector)? && halves(disk) == halves(&without))
+}

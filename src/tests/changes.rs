@@ -32,6 +32,9 @@ struct Cut {
 }
 
 impl Journal for Cut {
+    fn folder(&self) -> Option<PathBuf> {
+        self.journal.folder()
+    }
     fn changes(&self) -> io::Result<Vec<Name>> {
         self.journal.changes()
     }
@@ -174,6 +177,20 @@ impl Bench {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         self.restart();
+        name
+    }
+
+    /// The same, in the middle of its last step: all is written but the table and the start of the filesystem.
+    async fn cut_in_the_last_step(&mut self, change: Change) -> Name {
+        let name = self.cut_after(2, change).await;
+        let records = self.journal.records(name).expect("read");
+        let Some(crate::engine::State::Ready { step, .. }) = crate::engine::State::of(&records)
+        else {
+            panic!("it is ready")
+        };
+        for piece in step.start.iter().chain(step.halves.iter().flatten()) {
+            write(&self.disk, piece.at, &piece.old);
+        }
         name
     }
 
@@ -428,9 +445,12 @@ async fn a_resize_that_is_cut_off_leaves_all_as_it_was_or_is_finished_or_reverse
             assert_eq!(bench.make(make(2, 60, None)).await, DONE);
             put_file(format, &bench.disk, 2 * MIB, 60);
             let before = bench.disk().await;
-            let name = bench
-                .cut_after(records, Change::Resize { number: 1, length })
-                .await;
+            let resize = Change::Resize { number: 1, length };
+            let name = if way.is_some() {
+                bench.cut_in_the_last_step(resize).await
+            } else {
+                bench.cut_after(records, resize).await
+            };
             let left = bench.changer.left_over().expect("read");
             assert_eq!((left.len(), left[0].0), (1, name));
             let Some(way) = way else {
@@ -1209,7 +1229,14 @@ async fn another_disk_that_looks_the_same_is_not_taken_for_one_that_was_not_eras
 #[tokio::test]
 async fn a_part_that_is_mounted_by_now_is_not_taken_back() {
     let mut bench = Bench::new(40);
-    let name = bench.cut_after(2, make(2, 30, Some(Format::Ext4))).await;
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    put_file(Format::Ext4, &bench.disk, 2 * MIB, 30);
+    let before = bench.image();
+    let resize = Change::Resize {
+        number: 1,
+        length: 20 * MIB,
+    };
+    let name = bench.cut_in_the_last_step(resize).await;
     bench.computer.part("sda", "sda1", 2 * MIB, "8:1");
     fs::copy(&bench.disk, bench.computer.path().join("dev/sda1")).expect("copied");
     bench.computer.put(
@@ -1232,7 +1259,8 @@ async fn a_part_that_is_mounted_by_now_is_not_taken_back() {
         bench.go_on(name, Way::Reverse).await,
         Outcome::NotDone(Why::Stopped)
     );
-    assert_eq!(bench.disk().await.has, Has::Whole(Holds::Empty));
+    assert!(bench.image()[..3 * MIB as usize] == before[..3 * MIB as usize]);
+    assert!(bench.has_file(Format::Ext4, (2 * MIB, 30 * MIB)));
 }
 
 #[tokio::test]
@@ -1536,7 +1564,7 @@ async fn one_change_at_a_time_goes_on_with_a_disk() {
 #[tokio::test]
 async fn one_that_was_reversed_meanwhile_is_not_finished() {
     let mut bench = Bench::new(80);
-    let name = bench.cut_after(2, make(2, 10, None)).await;
+    let name = bench.cut_in_the_last_step(make(2, 10, None)).await;
     assert_eq!(
         bench.go_on(name, Way::Reverse).await,
         Outcome::NotDone(Why::Stopped)
@@ -1705,7 +1733,11 @@ async fn a_part_that_has_another_number_by_now_is_known_by_where_it_is() {
     for (records, change) in [(3, format), (2, Change::Mend { number: 1 })] {
         let mut bench = Bench::new(40);
         assert_eq!(bench.make(make(2, 30, Some(Format::Ext4))).await, DONE);
-        let name = bench.cut_after(records, change).await;
+        let name = if records == 2 {
+            bench.cut_in_the_last_step(change).await
+        } else {
+            bench.cut_after(records, change).await
+        };
         let again = ["-d", "1", "-n", "2:4096:65535", text(&bench.disk)];
         assert!(tool("sgdisk", &again).status.success());
         bench.computer.part("sda", "sda2", 2 * MIB, "8:2");
@@ -1744,6 +1776,9 @@ impl crate::server::Computer for Claims {
     }
     fn to_change(&self, name: &str) -> io::Result<Arc<dyn crate::engine::Device>> {
         self.linux.to_change(name)
+    }
+    fn has(&self, name: &str, folder: &Path) -> bool {
+        self.linux.has(name, folder)
     }
     fn claim(&self, _: &str, part: Option<u64>) -> io::Result<Box<dyn Send>> {
         assert!(
@@ -1982,4 +2017,265 @@ async fn a_format_that_lost_its_journal_says_that_all_can_be_written_over() {
         (cut.reversible, cut.written, cut.most),
         (false, 0, 60 * MIB)
     );
+}
+
+/// Writes an MBR with these parts, each from a sector on and so many long.
+fn write_mbr(disk: &Path, parts: [(u32, u32); 4]) {
+    let slots = parts.map(|(start, length)| {
+        let mut slot = [0; 16];
+        slot[4] = if length > 0 { 0x83 } else { 0 };
+        slot[8..12].copy_from_slice(&start.to_le_bytes());
+        slot[12..].copy_from_slice(&length.to_le_bytes());
+        slot
+    });
+    write(disk, 446, &[slots.as_flattened(), &[0x55, 0xAA]].concat());
+}
+
+fn format(number: Option<u64>, format: Option<Format>) -> Change {
+    Change::Format {
+        number,
+        format,
+        name: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_part_that_lies_over_the_table_or_another_part_is_left_alone() {
+    // As a disk image to install from has: a part from the very start, with another in it.
+    for (parts, number) in [
+        ([(0, 40960), (0, 0), (0, 0), (0, 0)], 1),
+        ([(2048, 40960), (20480, 2048), (0, 0), (0, 0)], 1),
+        ([(2048, 40960), (20480, 2048), (0, 0), (0, 0)], 2),
+    ] {
+        let bench = Bench::new(40);
+        write_mbr(&bench.disk, parts);
+        let before = bench.image();
+        for change in [
+            format(Some(number), Some(Format::Ext4)),
+            Change::Image {
+                number: Some(number),
+                length: None,
+                mark: Vec::new(),
+            },
+        ] {
+            assert_eq!(bench.disk().await.allows(&change), Err(Why::OddTable));
+            assert_eq!(bench.make(change).await, Outcome::NotDone(Why::OddTable));
+        }
+        assert!(bench.image() == before);
+    }
+    // One right beside another is.
+    let bench = Bench::new(40);
+    write_mbr(&bench.disk, [(2048, 20480), (22528, 20480), (0, 0), (0, 0)]);
+    assert_eq!(bench.make(format(Some(1), Some(Format::Ext4))).await, DONE);
+    assert_eq!(bench.make(format(Some(2), Some(Format::Ext4))).await, DONE);
+}
+
+#[tokio::test]
+async fn an_erased_part_stays_cut_off_whatever_keeps_it_from_going_on() {
+    // Its number is another one's by now, or no one's.
+    let mut bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 30, None)).await, DONE);
+    let name = bench
+        .cut_after(2, format(Some(1), Some(Format::Ext4)))
+        .await;
+    let again = ["-d", "1", "-n", "2:4096:65535", text(&bench.disk)];
+    assert!(tool("sgdisk", &again).status.success());
+    let is_cut = |outcome: Outcome, why: Why| {
+        assert!(
+            matches!(outcome, Outcome::CutOff(CutOff { why: is, reversible: false, .. }) if is == why)
+        );
+    };
+    is_cut(bench.go_on(name, Way::Finish).await, Why::NoPart);
+    is_cut(
+        bench.changer.outcome(name).expect("read").expect("there").2,
+        Why::NoPart,
+    );
+
+    // It is given a disk image for sectors of another size.
+    let bench = Bench::new(80);
+    let whole = Change::Image {
+        number: None,
+        length: None,
+        mark: Vec::new(),
+    };
+    let (name, work, sender) = bench.start(whole).await;
+    // Cut off before the first stretch was safe.
+    *bench.journal.left.lock().expect("unpoisoned") = Some(3);
+    let image = system(45);
+    tokio::select! {
+        () = async {
+            feed(&sender, &image).await;
+            std::future::pending().await
+        } => {}
+        () = async {
+            while !bench.journal.waited.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
+    work.stop();
+    assert!(matches!(ended(&work).await, Outcome::CutOff(_)));
+    *bench.journal.left.lock().expect("unpoisoned") = None;
+    let mut other = vec![0; 40 * MIB as usize];
+    other[510..512].copy_from_slice(&[0x55, 0xAA]);
+    other[450] = 0xEE;
+    let table = crate::edit::Gpt::empty(4096).halves(&super::listings::Held::of(other.clone()));
+    let [first, _] = table.expect("read").expect("fits");
+    other[..first.new.len()].copy_from_slice(&first.new);
+    let work = bench
+        .changer
+        .go_on(name, Way::Finish, false)
+        .expect("goes on");
+    feed(&work.feed, &other).await;
+    is_cut(ended(&work).await, Why::Missized);
+    is_cut(
+        bench.changer.outcome(name).expect("read").expect("there").2,
+        Why::Missized,
+    );
+}
+
+#[tokio::test]
+async fn a_change_that_only_the_journal_does_not_know_is_done_whichever_way_it_is_gone_on_with() {
+    for way in [Way::Finish, Way::Reverse] {
+        let mut bench = Bench::new(60);
+        let name = bench.cut_after(2, make(2, 50, Some(Format::Ext4))).await;
+        // The person sees the part, and puts something on it.
+        put_file(Format::Ext4, &bench.disk, 2 * MIB, 50);
+        assert_eq!(bench.go_on(name, way).await, DONE);
+        assert!(bench.has_file(Format::Ext4, (2 * MIB, 50 * MIB)));
+        assert_eq!(parts(&bench.disk().await).1.len(), 1);
+        // So is a resize, whose filesystem was used since.
+        let name = bench
+            .cut_after(
+                2,
+                Change::Resize {
+                    number: 1,
+                    length: 40 * MIB,
+                },
+            )
+            .await;
+        let part = bench.scratch.path().join("used");
+        fs::write(&part, &bench.image()[2 * MIB as usize..42 * MIB as usize]).expect("written");
+        assert!(
+            tool("debugfs", &["-w", "-R", "ssv mnt_count 7", text(&part)])
+                .status
+                .success()
+        );
+        write(&bench.disk, 2 * MIB, &fs::read(&part).expect("read"));
+        let used = bench.image();
+        assert_eq!(bench.go_on(name, way).await, DONE);
+        assert!(bench.image() == used);
+    }
+    // One half of the table is enough for the system to see a part.
+    let mut bench = Bench::new(60);
+    let before = bench.image();
+    let name = bench.cut_after(2, make(2, 50, None)).await;
+    let made = bench.image();
+    write(&bench.disk, 59 * MIB, &before[59 * MIB as usize..]);
+    let Outcome::CutOff(cut) = bench.go_on(name, Way::Reverse).await else {
+        panic!("its part is gone")
+    };
+    assert_eq!(cut.why, Why::NotReversible);
+    assert_eq!(bench.go_on(name, Way::Finish).await, DONE);
+    assert!(bench.image() == made);
+    // With neither, it can be reversed.
+    let name = bench.cut_after(2, Change::Delete { number: 1 }).await;
+    write(&bench.disk, 0, &made);
+    assert_eq!(
+        bench.go_on(name, Way::Reverse).await,
+        Outcome::NotDone(Why::Stopped)
+    );
+    assert!(bench.image() == made);
+}
+
+#[tokio::test]
+async fn the_only_good_half_of_a_table_is_known() {
+    for is_damaged in [false, true] {
+        let mut bench = Bench::new(40);
+        assert_eq!(bench.make(make(2, 10, None)).await, DONE);
+        if is_damaged {
+            write(&bench.disk, 512, &[0; 512]);
+        }
+        let name = bench.cut_after(2, make(20, 10, None)).await;
+        let records = bench.journal.records(name).expect("read");
+        let state = crate::engine::State::of(&records);
+        let Some(crate::engine::State::Ready { step, .. }) = state else {
+            panic!("it is ready")
+        };
+        assert_eq!(step.first_was_whole, !is_damaged);
+    }
+}
+
+#[tokio::test]
+async fn a_name_is_not_taken_for_what_a_tool_says_of_a_filesystem() {
+    // Each would be read as a line, or a number, of the tool's.
+    for name in ["Block size 1", "needs_recovery", "\nBlock size: 1"] {
+        let bench = Bench::new(80);
+        assert_eq!(bench.make(make(2, 60, None)).await, DONE);
+        put_file(Format::Ext4, &bench.disk, 2 * MIB, 60);
+        let part = bench.scratch.path().join("named");
+        fs::write(&part, &bench.image()[2 * MIB as usize..62 * MIB as usize]).expect("written");
+        assert!(tool("tune2fs", &["-L", name, text(&part)]).status.success());
+        write(&bench.disk, 2 * MIB, &fs::read(&part).expect("read"));
+        let before = bench.image();
+        let resized = bench
+            .make(Change::Resize {
+                number: 1,
+                length: 40 * MIB,
+            })
+            .await;
+        if name.starts_with('\n') {
+            assert!(
+                matches!(resized, Outcome::NotDone(Why::Tool(_))),
+                "{resized:?}"
+            );
+            assert!(bench.image() == before);
+        } else {
+            assert_eq!(resized, DONE, "{name}");
+            assert!(bench.has_file(Format::Ext4, (2 * MIB, 40 * MIB)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_change_is_made_to_the_disk_that_has_the_journal() {
+    let bench = Bench::new(40);
+    let numbers =
+        std::os::unix::fs::MetadataExt::dev(&fs::metadata(bench.kept.path()).expect("read"));
+    let numbers = format!(
+        "{}:{}",
+        rustix::fs::major(numbers),
+        rustix::fs::minor(numbers)
+    );
+    let why = || {
+        Outcome::NotDone(Why::Journal(
+            "it is on the disk that is to be changed".to_owned(),
+        ))
+    };
+    let link = |to: &str| {
+        let at = bench.computer.path().join("sys/dev/block");
+        let _ = fs::remove_dir_all(&at);
+        fs::create_dir_all(&at).expect("made");
+        std::os::unix::fs::symlink(bench.computer.path().join(to), at.join(&numbers))
+            .expect("linked");
+    };
+    // Its folder is on a part of the disk.
+    bench.computer.part("sda", "sda5", 30 * MIB, "8:5");
+    link("sys/block/sda/sda5");
+    assert_eq!(bench.make(make(2, 10, None)).await, why());
+    // Or on something that is built on it.
+    bench.computer.put("sys/block/dm-0/slaves/sda5", "");
+    fs::create_dir_all(bench.computer.path().join("sys/class/block")).expect("made");
+    std::os::unix::fs::symlink(
+        bench.computer.path().join("sys/block/sda/sda5"),
+        bench.computer.path().join("sys/class/block/sda5"),
+    )
+    .expect("linked");
+    link("sys/block/dm-0");
+    assert_eq!(bench.make(make(2, 10, None)).await, why());
+    // On another disk, it is in no one's way.
+    bench.computer.put("sys/block/sdb/size", "1");
+    link("sys/block/sdb");
+    fs::remove_dir_all(bench.computer.path().join("sys/block/sda/sda5")).expect("removed");
+    assert_eq!(bench.make(make(2, 10, None)).await, DONE);
 }

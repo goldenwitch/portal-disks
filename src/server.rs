@@ -78,6 +78,8 @@ pub(crate) trait Computer: Send + Sync + 'static {
     fn to_change(&self, name: &str) -> std::io::Result<Arc<dyn Device>>;
     /// Has a disk, or the part of it that starts at `part`, for the library alone until what this gives is dropped.
     fn claim(&self, name: &str, part: Option<u64>) -> std::io::Result<Box<dyn Send>>;
+    /// Whether a folder is on a disk, as far as the system says.
+    fn has(&self, name: &str, folder: &std::path::Path) -> bool;
     /// Has the system see a disk's parts as they are now, and says whether it does.
     fn take_up(&self, name: &str) -> bool;
 }

@@ -545,3 +545,20 @@ fn a_new_id_says_that_it_is_random() {
         assert_eq!((id[7] >> 4, id[8] >> 6), (4, 2), "{id:?}");
     }
 }
+
+#[test]
+fn a_part_that_has_any_of_the_table_is_not_apart_from_it() {
+    use crate::edit::Gpt;
+    use crate::table::is_apart;
+    let mut disk = Held::of(vec![0; 4 * MIB as usize]);
+    let mut table = Gpt::empty(512);
+    table.make(MIB, MIB, false, "").expect("made");
+    for half in table.halves(&disk).expect("read").expect("fits") {
+        disk.bytes[half.at as usize..][..half.new.len()].copy_from_slice(&half.new);
+    }
+    let is_apart = |start: u64, length: u64| is_apart(&disk, 512, (start, length)).expect("read");
+    let second = 4 * MIB - 33 * 512;
+    assert!(is_apart(MIB, MIB) && is_apart(34 * 512, second - 34 * 512));
+    assert!(!is_apart(0, 512) && !is_apart(33 * 512, MIB) && !is_apart(MIB, 3 * MIB));
+    assert!(!is_apart(MIB, second + 512 - MIB) && !is_apart(4 * MIB - 512, 512));
+}

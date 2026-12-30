@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::bytes::{u16_at, u32_at};
 use crate::change::Format;
 use crate::view::{BLOCK, InUse};
 
@@ -260,13 +261,18 @@ impl Format {
 
     /// Whether an ext4 filesystem was closed properly, and has no errors that it knows of.
     pub(crate) fn is_closed(file: &Path, stop: &AtomicBool) -> Result<bool, Refused> {
+        ext_block(file)?;
         let said = run("dumpe2fs", &["-h"], file, stop).map_err(|(_, refused)| refused)?;
         let said = String::from_utf8_lossy(&said);
         let is_clean = |line: &str| {
             line.strip_prefix("Filesystem state:")
                 .is_some_and(|state| state.trim() == "clean")
         };
-        Ok(said.lines().any(is_clean) && !said.contains("needs_recovery"))
+        let is_open = |line: &str| {
+            line.strip_prefix("Filesystem features:")
+                .is_some_and(|features| features.contains("needs_recovery"))
+        };
+        Ok(said.lines().any(is_clean) && !said.lines().any(is_open))
     }
 
     /// Whether Windows is asleep on an NTFS filesystem.
@@ -289,8 +295,7 @@ impl Format {
             Err((_, Refused::Failed(said))) if said.contains("wiped out") => {}
             went => drop(went.map_err(gone)?),
         }
-        let info = run("ntfsinfo", &["-m", "-f"], file, stop).map_err(gone)?;
-        let cluster = number_after(&info, "Cluster Size:").ok_or_else(|| odd("ntfsinfo"))?;
+        let cluster = cluster(file)?;
         let about =
             run("ntfsinfo", &["-f", "-v", "-F", "hiberfil.sys"], file, stop).map_err(gone)?;
         let first =
@@ -321,14 +326,13 @@ impl Format {
     ) -> Result<InUse, Refused> {
         let gone = |(_, refused)| refused;
         if self == Self::Ntfs {
-            let info =
-                run("ntfsresize", &["--info", "--no-progress-bar"], file, stop).map_err(gone)?;
-            let cluster = number_after(&info, "Cluster size").ok_or_else(|| odd("ntfsresize"))?;
+            run("ntfsresize", &["--info", "--no-progress-bar"], file, stop).map_err(gone)?;
+            let cluster = cluster(file)?;
             let bits = run("ntfscat", &[THE_FILE, "$Bitmap"], file, stop).map_err(gone)?;
             return Ok(by_blocks(&bits, cluster, length));
         }
+        let size = ext_block(file)?;
         let said = run("dumpe2fs", &[], file, stop).map_err(gone)?;
-        let size = number_after(&said, "Block size").ok_or_else(|| odd("dumpe2fs"))?;
         let mut in_use = InUse::all();
         let blocks = length / BLOCK;
         in_use.free_from(0, blocks);
@@ -358,8 +362,7 @@ impl Format {
                 run("ntfsresize", &["--info", "--no-progress-bar"], file, stop).map_err(gone)?;
             return number_after(&info, "You might resize at").ok_or_else(|| odd("ntfsresize"));
         }
-        let size = run("dumpe2fs", &["-h"], file, stop).map_err(gone)?;
-        let size = number_after(&size, "Block size").ok_or_else(|| odd("dumpe2fs"))?;
+        let size = ext_block(file)?;
         let least = run("resize2fs", &["-P"], file, stop).map_err(gone)?;
         number_after(&least, "Estimated minimum size of the filesystem")
             .map(|blocks| blocks * size)
@@ -400,16 +403,67 @@ fn odd(tool: &str) -> Refused {
     Refused::Failed(format!("{tool} said something that isn't understood"))
 }
 
-/// The first number after `what` in what a tool said.
+/// The first number in the line that starts with `what`, of what a tool said.
 fn number_after(said: &[u8], what: &str) -> Option<u64> {
     let said = String::from_utf8_lossy(said);
-    let rest = &said[said.find(what)? + what.len()..];
+    let rest = said.lines().find_map(|line| line.strip_prefix(what))?;
     let digits: String = rest
         .chars()
         .skip_while(|c| !c.is_ascii_digit())
         .take_while(char::is_ascii_digit)
         .collect();
     digits.parse().ok()
+}
+
+/// The start of a filesystem. Its sizes are read from there: a tool says them among names that whoever made it chose.
+fn start_of(file: &Path) -> Result<[u8; 2048], Refused> {
+    let mut start = [0; 2048];
+    std::fs::File::open(file)
+        .and_then(|mut file| file.read_exact(&mut start))
+        .map_err(|error| Refused::Failed(error.to_string()))?;
+    Ok(start)
+}
+
+/// How large an ext filesystem's blocks are. What its tools say of it is read line by line, so one with a name that would make lines of its
+/// own is refused.
+fn ext_block(file: &Path) -> Result<u64, Refused> {
+    let start = start_of(file)?;
+    let block = &start[1024..];
+    let size = 1024_u64
+        .checked_shl(u32_at(block, 24))
+        .filter(|size| *size <= 65536);
+    // Its name, where it was mounted, where its first and last errors were, and how it is mounted.
+    let names = [
+        (0x78, 16),
+        (0x88, 64),
+        (0x1A8, 32),
+        (0x1E0, 32),
+        (0x200, 64),
+    ];
+    let is_text = |&(at, length): &(usize, usize)| {
+        let mut name = block[at..at + length].iter().take_while(|&&byte| byte != 0);
+        name.all(|byte| !byte.is_ascii_control())
+    };
+    match size {
+        Some(size) if u16_at(block, 0x38) == 0xEF53 && names.iter().all(is_text) => Ok(size),
+        _ => Err(odd("the filesystem")),
+    }
+}
+
+/// How large the clusters of an NTFS filesystem are.
+fn cluster(file: &Path) -> Result<u64, Refused> {
+    let start = start_of(file)?;
+    let sectors = match start[13] {
+        few @ 0..=128 => u64::from(few),
+        // A power of two, as what is left to 256.
+        many => 1_u64.checked_shl(256 - u32::from(many)).unwrap_or_default(),
+    };
+    let size = u64::from(u16_at(&start, 11)) * sectors;
+    if &start[3..7] == b"NTFS" && size.is_power_of_two() && (256..=2 << 20).contains(&size) {
+        Ok(size)
+    } else {
+        Err(odd("the filesystem"))
+    }
 }
 
 /// A bit for each cluster as a bit for each block. What the clusters don't reach is in use, as the last sector is.

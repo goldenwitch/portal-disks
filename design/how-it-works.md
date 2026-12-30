@@ -87,12 +87,15 @@ The server checks these before it begins, and says which it was:
   part that a system sleeps on, or the whole disk.
 - **What is on the part doesn't allow a resize:** Windows has to check it first, it is damaged, or it is a kind that
   can't be resized. The server itself looks for a sleeping Windows and for an NTFS filesystem that wasn't closed
-  properly, since `ntfsresize` would resize both.
+  properly, since `ntfsresize` would resize both. An ext4 filesystem with a name that isn't text can't be resized, as
+  the server reads what its tools say of it.
 - **The table doesn't allow it:** it is MBR, and the change is to the table. Or it was made for sectors of another
   size than the disk has, as when a disk was moved out of a USB case, and the disk can then be changed only as a
   whole.
 - **The table is laid out in another way** than the server writes one, so that something would be lost: its entries
   are elsewhere, the first sector has a second table, or a part is where the table's second half goes.
+- **The part lies over the table or over another part,** as in the image of a hybrid installation disk. What is
+  written to it would be written over those too. The disk can be erased as a whole.
 - **There isn't room,** or the disk can't be written to.
 - **Another change to that disk is under way or cut off,** or there is no [journal](#the-journal).
 
@@ -190,7 +193,8 @@ The journal erases its record once the application has had an outcome of *done* 
 stays, until it is:
 
 - **finished:** the last step is done again, the part is formatted again, or the disk image goes on
-- **reversed,** if it was one that is prepared first: the server puts back what was in those blocks
+- **reversed,** if it was one that is prepared first: the server puts back what was in those blocks, unless [the
+  change turns out to be done](changes.md#prepared-first)
 - **forgotten:** the record is erased, and the disk stays as it is. If it has a note, that part or disk can then only
   be erased.
 

@@ -198,6 +198,10 @@ impl Disk {
             return Err(Why::Protected(why.clone()));
         }
         self.is_free(part.start, part.length)?;
+        // What is written to one part would be written over another too, or over the table.
+        if part.start < self.sector || self.overlapping(part.start, part.length).count() > 1 {
+            return Err(Why::OddTable);
+        }
         if sleeper.is_some_and(|sleeper| sleeper != number) {
             return Err(Why::Asleep);
         }
@@ -241,12 +245,17 @@ impl Disk {
 
     /// Whether nothing uses a part that has any of these bytes. In some tables, one part lies in another.
     pub(crate) fn is_free(&self, start: u64, length: u64) -> Result<(), Why> {
-        let end = start.saturating_add(length);
-        let mut there = self
-            .parts()
-            .filter(|part| part.start < end && start < part.start.saturating_add(part.length));
-        let used = there.find_map(|part| part.uses.first());
+        let used = self
+            .overlapping(start, length)
+            .find_map(|part| part.uses.first());
         used.map_or(Ok(()), |by| Err(Why::InUse(by.clone())))
+    }
+
+    /// The parts that have any of these bytes.
+    fn overlapping(&self, start: u64, length: u64) -> impl Iterator<Item = &Part> {
+        let end = start.saturating_add(length);
+        self.parts()
+            .filter(move |part| part.start < end && start < part.start.saturating_add(part.length))
     }
 
     fn fits(&self, change: &Change, room: u64) -> Result<(), Why> {
@@ -307,7 +316,7 @@ pub enum Why {
     Unclosed,
     /// It isn't an ext filesystem.
     NotMendable,
-    /// The table isn't laid out as the library writes one, and something would be lost.
+    /// The table isn't laid out as the library writes one, or the part lies over another or over the table, and something would be lost.
     OddTable,
     /// A name or a mark is too long.
     TooLong,

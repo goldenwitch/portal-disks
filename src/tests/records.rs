@@ -13,6 +13,7 @@ fn piece(at: u64) -> Piece {
 
 fn records() -> Vec<Record> {
     let step = |start: Option<Piece>, halves| Step {
+        first_was_whole: start.is_some(),
         start,
         others: vec![piece(5), piece(6)],
         halves,
@@ -153,11 +154,38 @@ fn the_records_together_say_where_a_change_is() {
         &[ready][..],
         &[most],
         &[done],
-        &[erasing, begun],
         &[erasing, ready],
         &[begun, most],
-        &[begun, erasing],
     ] {
         assert_eq!(of(nonsense), None, "{nonsense:?}");
+    }
+}
+
+/// A record of a session that was lost can reach the journal after newer ones.
+#[test]
+fn a_late_record_of_the_beginning_changes_nothing() {
+    use crate::engine::{Record, State, Step};
+    let asked = || b"asked".to_vec();
+    let erasing = || Record::Erasing {
+        asked: asked(),
+        from: 0,
+        length: 100,
+    };
+    let of = |records: &[Record]| {
+        let records: Vec<_> = records.iter().map(Record::to_bytes).collect();
+        State::of(&records)
+    };
+    let ready = [Record::Begun(asked()), Record::Ready(Step::default())];
+    let far = [
+        erasing(),
+        Record::Most(20),
+        Record::Safe(10, [1; 32]),
+        Record::Belongs(vec![1]),
+    ];
+    for (records, late) in [(&ready[..], Record::Begun(asked())), (&far[..], erasing())] {
+        let state = of(records);
+        assert!(state.is_some());
+        let late = [records, &[late]].concat();
+        assert_eq!(of(&late), state);
     }
 }
