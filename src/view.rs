@@ -246,6 +246,19 @@ impl Shown {
         Ok(bytes)
     }
 
+    /// What the tool is told. It waits for as long as it has no answer, so it has one even if this goes wrong in a way that no one thought of.
+    fn answer<T>(&self, at: u64, does: impl FnOnce() -> Result<T, Failed>) -> Result<T, Errno> {
+        let went = std::panic::catch_unwind(std::panic::AssertUnwindSafe(does));
+        let went = went.unwrap_or_else(|_| {
+            let error = io::Error::other("the view of the part failed");
+            Err(Failed::Disk {
+                error,
+                at: self.from + at,
+            })
+        });
+        went.map_err(|failed| self.fail(failed))
+    }
+
     fn write(&self, at: u64, bytes: &[u8]) -> Result<(), Failed> {
         let mut state = self.state();
         let end = at + bytes.len() as u64;
@@ -385,9 +398,9 @@ impl Filesystem for Files {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        match self.0.read(at, u64::from(size)) {
+        match self.0.answer(at, || self.0.read(at, u64::from(size))) {
             Ok(bytes) => reply.data(&bytes),
-            Err(failed) => reply.error(self.0.fail(failed)),
+            Err(error) => reply.error(error),
         }
     }
 
@@ -403,9 +416,9 @@ impl Filesystem for Files {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.0.write(at, bytes) {
+        match self.0.answer(at, || self.0.write(at, bytes)) {
             Ok(()) => reply.written(bytes.len() as u32),
-            Err(failed) => reply.error(self.0.fail(failed)),
+            Err(error) => reply.error(error),
         }
     }
 }

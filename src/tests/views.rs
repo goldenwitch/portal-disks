@@ -56,6 +56,27 @@ impl Disk {
     }
 }
 
+/// Writes to a view, as a tool does. If this program did it itself and the view didn't answer, it could not even be killed.
+fn tool_writes(view: &View, bytes: &[u8], at: u64) -> bool {
+    let mut tool = Command::new("dd")
+        .args([
+            "bs=1M",
+            "iflag=fullblock",
+            "conv=notrunc",
+            "oflag=seek_bytes",
+            "status=none",
+        ])
+        .arg(format!("seek={at}"))
+        .arg(format!("of={}", view.file().display()))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("started");
+    let mut stdin = tool.stdin.take().expect("piped");
+    std::io::Write::write_all(&mut stdin, bytes).expect("taken");
+    drop(stdin);
+    tool.wait().expect("ended").success()
+}
+
 /// A file of 3 MiB in a filesystem, put there or read from there.
 fn put(kind: Format, file: &Path, from: &Path) {
     let from = from.to_str().expect("text");
@@ -266,17 +287,12 @@ fn a_view_of_what_is_to_be_erased_shows_none_of_what_is_there() {
         disk.folder.path(),
     )
     .expect("shown");
-    let file = std::fs::File::options()
-        .read(true)
-        .write(true)
-        .open(view.file())
-        .expect("opened");
     // A few bytes, around which a tool counts on zeros.
-    std::os::unix::fs::FileExt::write_all_at(&file, b"tool", 100).expect("written");
+    assert!(tool_writes(&view, b"tool", 100));
     let first = view.first(MIB).expect("read");
     assert_eq!(&first[100..104], b"tool");
     assert!(first.iter().filter(|&&byte| byte != 0).count() == 4);
-    let shown = std::fs::read(view.file()).expect("read");
+    let shown = run("cat", &[], &view.file(), &NEVER).expect("read");
     assert!(
         shown[..MIB as usize] == first && shown[MIB as usize..].iter().all(|&byte| byte == 0xA5)
     );
@@ -309,12 +325,7 @@ fn one_write_over_blocks_of_both_kinds_holds_back_those_in_use() {
     in_use.take(2);
     in_use.take(3);
     let view = disk.view((MIB, 3 * MIB), in_use);
-    let file = File::options()
-        .write(true)
-        .open(view.file())
-        .expect("opened");
-    std::os::unix::fs::FileExt::write_all_at(&file, &[7; 6 * 4096], 0).expect("written");
-    drop(file);
+    assert!(tool_writes(&view, &[7; 6 * 4096], 0));
     let blocks = disk.bytes()[MIB as usize..][..7 * 4096]
         .chunks(4096)
         .map(|block| block[0])
@@ -337,11 +348,7 @@ fn one_write_over_blocks_of_both_kinds_holds_back_those_in_use() {
 fn a_tool_that_writes_past_the_end_is_refused_and_where_is_known() {
     let disk = Disk::new(4);
     let view = disk.view((MIB, 2 * MIB), InUse::none(2 * MIB));
-    let file = File::options()
-        .write(true)
-        .open(view.file())
-        .expect("opened");
-    std::os::unix::fs::FileExt::write_all_at(&file, &[7; 4096], 2 * MIB).expect_err("refused");
+    assert!(!tool_writes(&view, &[7; 4096], 2 * MIB));
     let Some(crate::view::Failed::Disk { at, .. }) = view.failed() else {
         panic!("it isn't known")
     };
@@ -373,4 +380,56 @@ fn a_block_is_in_use_if_any_cluster_in_it_is() {
 fn the_first_cluster_is_found_under_the_line_that_names_all_three() {
     let said = "Dumping attribute $DATA (0x80)\n\tVCN of the last: 9\n\t7\t8\t9\n\tLCN Length\n\t5 6 7\n\tVCN\t\tLCN\t\tLength\n\t0x0\t\t0x1f\t\t0x4\n";
     assert_eq!(first_cluster(said), Some(31));
+}
+
+#[test]
+fn a_tool_has_an_answer_even_if_the_view_goes_wrong() {
+    /// A disk that nothing can be asked of.
+    struct Broken;
+    impl Bytes for Broken {
+        fn length(&self) -> u64 {
+            4 * MIB
+        }
+        fn read_at(&self, _: &mut [u8], _: u64) -> std::io::Result<()> {
+            panic!("no one thought of this")
+        }
+    }
+    impl Device for Broken {
+        fn write_at(&self, _: &[u8], _: u64) -> std::io::Result<()> {
+            panic!("no one thought of this")
+        }
+        fn keep(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn forget(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn read_back(&self, _: &mut [u8], _: u64) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let folder = tempfile::tempdir().expect("a folder");
+    let place = (MIB, 2 * MIB);
+    let view = View::of(
+        Arc::new(Broken),
+        place,
+        InUse::none(2 * MIB),
+        MIB,
+        folder.path(),
+    )
+    .expect("shown");
+    let read = run("cat", &[], &view.file(), &NEVER);
+    assert!(
+        matches!(read, Err((Some(1), Refused::Failed(_)))),
+        "{read:?}"
+    );
+    assert!(matches!(
+        view.failed(),
+        Some(crate::view::Failed::Disk { at: MIB, .. })
+    ));
+    assert!(!tool_writes(&view, &[7; 4096], 8192));
+    let Some(crate::view::Failed::Disk { at, .. }) = view.failed() else {
+        panic!("it isn't known")
+    };
+    assert_eq!(at, MIB + 8192);
 }
