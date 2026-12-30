@@ -618,7 +618,7 @@ impl Change {
                 format,
                 name,
             } => {
-                number(&mut to, 4);
+                number(&mut to, 8);
                 number_or_none(&mut to, *part);
                 number(&mut to, Format::code(*format));
                 field(&mut to, name.as_bytes());
@@ -628,7 +628,7 @@ impl Change {
                 length,
                 mark,
             } => {
-                number(&mut to, 5);
+                number(&mut to, 9);
                 number_or_none(&mut to, *part);
                 number_or_none(&mut to, *length);
                 field(&mut to, mark);
@@ -663,12 +663,13 @@ impl Change {
                 number: from.number()?,
                 length: from.number()?,
             },
-            4 => Self::Format {
+            // 4 and 5 were these, with the whole disk as part 0. A journal can have them from then, and they aren't to be misread.
+            8 => Self::Format {
                 number: from.number_or_none()?,
                 format: Format::of(from.number()?)?,
                 name: from.text()?,
             },
-            5 => Self::Image {
+            9 => Self::Image {
                 number: from.number_or_none()?,
                 length: from.number_or_none()?,
                 mark: from.bytes()?,

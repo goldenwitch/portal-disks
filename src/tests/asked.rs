@@ -482,6 +482,12 @@ fn a_change_goes_over_as_it_is_and_nothing_else_is_one() {
         Change::from_bytes(&format(None, &"x".repeat(257)).to_bytes()),
         None
     );
+    // As these were written when the whole disk was part 0.
+    for old in [4_u64, 5] {
+        let mut bytes = format(None, "x").to_bytes();
+        bytes[4..12].copy_from_slice(&old.to_le_bytes());
+        assert_eq!(Change::from_bytes(&bytes), None);
+    }
     let target = divided(Table::Gpt).target();
     let bytes = target.to_bytes();
     assert_eq!(crate::Target::from_bytes(&bytes), Some(target));

@@ -1163,6 +1163,11 @@ impl Changer {
             format
                 .would_make(&self.among, length, name, place, &work.stop)
                 .map_err(|refused| End::Not(refused.into()))?;
+            // The tool works on a view, which can't be shown everywhere, and holds back the first MiB.
+            drop(self.view(found, (from, length), InUse::all())?);
+            if self.most < engine::held(length) {
+                return Err(Why::TooMuch.into());
+            }
         }
         let until_stopped = Patient::new(self, Some(&work.stop));
         let begun = match far {
