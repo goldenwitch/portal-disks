@@ -143,6 +143,29 @@ impl Disk {
         }
     }
 
+    /// Whether the change is to nothing that the server's application protects.
+    pub(crate) fn leaves_be(&self, change: &Change) -> Result<(), Why> {
+        let (parts, whole) = match change {
+            Change::Make { .. } => (Vec::new(), false),
+            Change::Delete { number }
+            | Change::Resize { number, .. }
+            | Change::Discard { number }
+            | Change::Mend { number } => (vec![*number], false),
+            Change::Format { number, .. } | Change::Image { number, .. } => {
+                (number.iter().copied().collect(), number.is_none())
+            }
+        };
+        let parts = self
+            .parts()
+            .filter(|part| whole || parts.contains(&part.number));
+        let mut why = self
+            .protected
+            .iter()
+            .chain(parts.filter_map(|part| part.protected.as_ref()));
+        why.next()
+            .map_or(Ok(()), |why| Err(Why::Protected(why.clone())))
+    }
+
     /// Why this disk can't be changed so, by what the listing says of it. The server checks this and more.
     ///
     /// # Errors
@@ -152,9 +175,8 @@ impl Disk {
         if self.read_only {
             return Err(Why::ReadOnly);
         }
-        if let Some(why) = &self.protected {
-            return Err(Why::Protected(why.clone()));
-        }
+        // What is protected often is in use as well, and stopping that wouldn't help.
+        self.leaves_be(change)?;
         change.is_short()?;
         let whole = matches!(
             change,
@@ -178,9 +200,6 @@ impl Disk {
                 .chain(self.parts().flat_map(|part| &part.uses));
             if let Some(by) = uses.next() {
                 return Err(Why::InUse(by.clone()));
-            }
-            if let Some(why) = self.parts().find_map(|part| part.protected.clone()) {
-                return Err(Why::Protected(why));
             }
             return self.fits(change, self.length);
         }
@@ -215,9 +234,6 @@ impl Disk {
             }
         };
         let part = self.part(number).ok_or(Why::NoPart)?;
-        if let Some(why) = &part.protected {
-            return Err(Why::Protected(why.clone()));
-        }
         self.is_free(part.start, part.length)?;
         // What is written to one part would be written over another too, or over the table.
         if part.start < self.sector || self.overlapping(part.start, part.length).count() > 1 {

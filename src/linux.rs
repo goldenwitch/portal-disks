@@ -2,7 +2,7 @@
 //! The disks of a Linux computer: which there are and what has them in use from `/sys` and `/proc`, and what is on them
 //! from `/dev`.
 //!
-//! Every path is under a root, `/` on a computer, so that a test can make one up.
+//! Every path is under a root, `/` on a computer, so that a test can make one up, also an application's.
 
 use std::fs::{self, File};
 use std::io;
@@ -420,8 +420,8 @@ impl Computer for Linux {
     }
 
     fn take_up(&self, name: &str) -> bool {
-        // A computer that is made up has no parts of its own.
-        if self.root != Path::new("/") {
+        // The system has parts of devices alone, and a disk can be a file.
+        if self.device(name).is_file() {
             return true;
         }
         // Other programs look at a disk that has changed too, and can be in the way for a moment.

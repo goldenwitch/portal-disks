@@ -10,7 +10,7 @@ use std::time::Duration;
 use contracts_behaviors::typed::{Answer, Awaited, End, Given, Next, Source, stock};
 use contracts_behaviors::{Failed, Refusal, Session};
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::change::{Change, CutOff, Outcome, Target, Why};
 use crate::changer::{ByName, Changer, Fed, Work};
@@ -404,6 +404,8 @@ pub type ServerKinds<S> = disks::server::Kinds<S, (), Arc<[u8]>, (), ()>;
 
 /// The journal that the client's application attached there, for the server to use over the session. It can't be reached once the session is
 /// over, and the application then attaches the one of the next.
+///
+/// The server calls it from threads of its own. A call waits for the other computer, and panics in async code.
 pub struct ClientJournal<S: Session> {
     kinds: ServerKinds<S>,
     runtime: Handle,
@@ -435,6 +437,25 @@ impl<S: Session> ClientJournal<S> {
         }
     }
 
+    /// Asks the client, and waits for what it says, which async code can't. What is asked is a task of the runtime's, which is dropped with it, so that a
+    /// program can end while it waits.
+    fn ask<T: Send + 'static, F: Future<Output = io::Result<T>> + Send + 'static>(
+        &self,
+        asks: impl FnOnce(ServerKinds<S>) -> F,
+    ) -> io::Result<T> {
+        let (tell, told) = oneshot::channel();
+        let asking = asks(self.kinds.clone());
+        self.runtime.spawn(async move {
+            let _ = tell.send(asking.await);
+        });
+        let ends = |_| {
+            Err(io::Error::other(
+                "the program stopped before the other computer answered",
+            ))
+        };
+        told.blocking_recv().unwrap_or_else(ends)
+    }
+
     async fn judged<R: contracts_behaviors::typed::Typed>(
         mut said: Awaited<R>,
         judge: impl Fn(R) -> io::Result<()>,
@@ -448,12 +469,8 @@ impl<S: Session> ClientJournal<S> {
 
 impl<S: Session> Journal for ClientJournal<S> {
     fn changes(&self) -> io::Result<Vec<Name>> {
-        self.runtime.block_on(async {
-            let asked = self
-                .kinds
-                .which
-                .open_awaited_when_room(disks::Which, ())
-                .await;
+        self.ask(|kinds| async move {
+            let asked = kinds.which.open_awaited_when_room(disks::Which, ()).await;
             let (mut said, mut names) = (asked.map_err(|refusal| lost(&refusal))?, Vec::new());
             loop {
                 match said.next().await {
@@ -469,9 +486,8 @@ impl<S: Session> Journal for ClientJournal<S> {
     }
 
     fn records(&self, change: Name) -> io::Result<Vec<Vec<u8>>> {
-        self.runtime.block_on(async {
-            let asked = self
-                .kinds
+        self.ask(|kinds| async move {
+            let asked = kinds
                 .recall
                 .open_awaited_when_room(disks::Recall { name: change.0 }, ())
                 .await;
@@ -494,11 +510,11 @@ impl<S: Session> Journal for ClientJournal<S> {
     }
 
     fn add(&self, change: Name, record: &[u8]) -> io::Result<()> {
-        self.runtime.block_on(async {
-            let asked = self
-                .kinds
+        let record = record.into();
+        self.ask(|kinds| async move {
+            let asked = kinds
                 .keep
-                .open_awaited_when_room(disks::Keep { name: change.0 }, record.into())
+                .open_awaited_when_room(disks::Keep { name: change.0 }, record)
                 .await;
             let judge = |said| match said {
                 keep::Received::Safe => Ok(()),
@@ -509,9 +525,8 @@ impl<S: Session> Journal for ClientJournal<S> {
     }
 
     fn erase(&self, change: Name) -> io::Result<()> {
-        self.runtime.block_on(async {
-            let asked = self
-                .kinds
+        self.ask(|kinds| async move {
+            let asked = kinds
                 .erase
                 .open_awaited_when_room(disks::Erase { name: change.0 }, ())
                 .await;

@@ -109,7 +109,7 @@ pub(crate) trait Computer: Send + Sync + 'static {
 
 impl Disk {
     /// Has the application say what it protects.
-    fn protect(&mut self, protects: &Protects) {
+    pub(crate) fn protect(&mut self, protects: &Protects) {
         let of = |disk: &Disk, part| protects(disk, part);
         let whys: Vec<_> = self.parts().map(|part| of(self, Some(part))).collect();
         let why = of(self, None);
@@ -159,10 +159,19 @@ impl Server {
     #[must_use]
     pub fn new() -> Self {
         #[cfg(target_os = "linux")]
-        let computer = crate::linux::Linux::at("/");
+        return Self::at("/");
         #[cfg(not(target_os = "linux"))]
-        let computer = crate::elsewhere::Elsewhere;
-        Self::of(computer)
+        Self::of(crate::elsewhere::Elsewhere)
+    }
+
+    /// The computer whose `/sys`, `/proc` and `/dev` are under `root`, on Linux alone. It is for an application's tests, over disks that are
+    /// files: [the docs](https://github.com/goldenwitch/portal-disks/blob/main/docs/change-the-disks.md#test-your-application) say what has to
+    /// be there. What is at `dev/<name>` is really written to. Another root can't stand for a live system, as a container's for its
+    /// host: what has its disks in use couldn't be told.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn at(root: impl Into<PathBuf>) -> Self {
+        Self::of(crate::linux::Linux::at(root))
     }
 
     pub(crate) fn of(computer: impl Computer) -> Self {

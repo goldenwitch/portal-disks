@@ -101,7 +101,7 @@ impl Computer {
     }
 
     async fn list(&self) -> Result<Vec<Disk>, NotListed> {
-        listed(&Server::of(Linux::at(self.0.path()))).await
+        listed(&Server::at(self.0.path())).await
     }
 
     pub(super) async fn only(&self) -> Disk {
