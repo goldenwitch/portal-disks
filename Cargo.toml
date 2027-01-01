@@ -15,7 +15,7 @@ unsafe_code = "forbid"
 all = "warn"
 
 [features]
-# A server over a computer that is made up, for the tests of an application (Server::made_up).
+# A server whose computer is made up, for the tests of an application (src/testing.rs).
 testing = []
 
 [dependencies]

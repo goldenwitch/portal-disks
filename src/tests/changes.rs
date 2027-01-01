@@ -13,6 +13,7 @@ use super::made::{Computer, fill, parts, text, tool, write};
 use crate::changer::{ByName, Changer, Fed, Work};
 use crate::engine::Way;
 use crate::linux::Linux;
+use crate::testing::MadeUp;
 use crate::{
     Change, CutOff, Disk, FolderJournal, Format, Has, Holds, Journal, Name, Outcome, Table, Use,
     Why,
@@ -102,7 +103,7 @@ impl Bench {
         let disk = computer.disk("sda", mib, "ata1/x");
         computer.put("sys/block/sda/serial", "S1");
         let kept = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("a folder");
-        let linux = Arc::new(Linux::at(computer.path()));
+        let linux = Arc::new(MadeUp::at(computer.path()));
         let changer = Arc::new(Changer::new(
             linux,
             Arc::new(protects),
@@ -127,7 +128,7 @@ impl Bench {
 
     /// The server's program starts again.
     fn restart(&mut self) {
-        let linux = Arc::new(Linux::at(self.computer.path()));
+        let linux = Arc::new(MadeUp::at(self.computer.path()));
         self.changer = Arc::new(Changer::new(
             linux,
             Arc::new(|_, _| None),
@@ -1782,7 +1783,7 @@ async fn a_part_that_has_another_number_by_now_is_known_by_where_it_is() {
 
 /// A computer that keeps what was claimed of it, and on which another program can have everything.
 struct Claims {
-    linux: Linux,
+    linux: MadeUp,
     claimed: Mutex<Vec<Option<u64>>>,
     is_taken: AtomicBool,
     /// Something goes wrong that no one thought of.
@@ -1879,7 +1880,7 @@ impl crate::server::Computer for Claims {
 async fn what_a_change_touches_is_claimed_and_no_more() {
     let mut bench = Bench::new(80);
     let claims = Arc::new(Claims {
-        linux: Linux::at(bench.computer.path()),
+        linux: MadeUp::at(bench.computer.path()),
         claimed: Mutex::default(),
         is_taken: AtomicBool::new(false),
         panics: AtomicBool::new(false),
@@ -2118,7 +2119,7 @@ async fn why_no_disk_is_known_is_said_and_a_change_can_go_on_afterwards() {
         let target = bench.disk().await.target();
         let name = bench.cut_in_the_last_step(make(2, 10, None)).await;
         let claims = Arc::new(Claims {
-            linux: Linux::at(bench.computer.path()),
+            linux: MadeUp::at(bench.computer.path()),
             claimed: Mutex::default(),
             is_taken: AtomicBool::new(false),
             panics: AtomicBool::new(false),
@@ -2489,7 +2490,7 @@ async fn an_older_table_is_not_taken_for_the_one_that_the_disk_has() {
 async fn a_range_that_no_one_waits_for_is_waited_out() {
     let mut bench = Bench::new(40);
     let claims = Arc::new(Claims {
-        linux: Linux::at(bench.computer.path()),
+        linux: MadeUp::at(bench.computer.path()),
         claimed: Mutex::default(),
         is_taken: AtomicBool::new(false),
         panics: AtomicBool::new(false),
@@ -2737,7 +2738,7 @@ async fn a_disk_that_answers_slowly_is_listed_and_its_changes_can_be_stopped() {
     write(&bench.disk, 2 * MIB, &sleeping_windows(30));
     let target = bench.disk().await.target();
     let slow = || Claims {
-        linux: Linux::at(bench.computer.path()),
+        linux: MadeUp::at(bench.computer.path()),
         claimed: Mutex::default(),
         is_taken: AtomicBool::new(false),
         panics: AtomicBool::new(false),
@@ -2781,7 +2782,7 @@ async fn where_a_windows_can_be_asleep_nothing_beside_it_is_changed() {
     assert_eq!(bench.make(make(2, 30, None)).await, DONE);
     write(&bench.disk, 2 * MIB, &sleeping_windows(30));
     let claims = Claims {
-        linux: Linux::at(bench.computer.path()),
+        linux: MadeUp::at(bench.computer.path()),
         claimed: Mutex::default(),
         is_taken: AtomicBool::new(false),
         panics: AtomicBool::new(false),
@@ -2820,7 +2821,7 @@ async fn a_format_that_holds_back_too_much_erases_nothing() {
     let before = bench.image();
     let among = |bench: &mut Bench, most| {
         let (linux, kept) = (
-            Arc::new(Linux::at(bench.computer.path())),
+            Arc::new(MadeUp::at(bench.computer.path())),
             bench.kept.path().to_owned(),
         );
         bench.changer = Arc::new(Changer::new(linux, Arc::new(|_, _| None), most, kept));
@@ -2838,7 +2839,7 @@ async fn a_format_that_holds_back_too_much_erases_nothing() {
 async fn what_looks_at_a_disk_for_a_moment_is_waited_out() {
     let mut bench = Bench::new(40);
     let claims = Arc::new(Claims {
-        linux: Linux::at(bench.computer.path()),
+        linux: MadeUp::at(bench.computer.path()),
         claimed: Mutex::default(),
         is_taken: AtomicBool::new(false),
         panics: AtomicBool::new(false),
@@ -2904,7 +2905,7 @@ async fn a_disk_that_is_taken_is_refused_whenever_that_is_found() {
         .cut_in_the_last_step(Change::Delete { number: 1 })
         .await;
     let claims = Arc::new(Claims {
-        linux: Linux::at(bench.computer.path()),
+        linux: MadeUp::at(bench.computer.path()),
         claimed: Mutex::default(),
         is_taken: AtomicBool::new(false),
         panics: AtomicBool::new(false),
@@ -2942,7 +2943,7 @@ async fn a_disk_that_is_taken_is_refused_whenever_that_is_found() {
 async fn to_wait_for_a_disk_does_not_have_the_system_look_at_it_again() {
     let mut bench = Bench::new(40);
     let claims = Arc::new(Claims {
-        linux: Linux::at(bench.computer.path()),
+        linux: MadeUp::at(bench.computer.path()),
         claimed: Mutex::default(),
         is_taken: AtomicBool::new(false),
         panics: AtomicBool::new(false),

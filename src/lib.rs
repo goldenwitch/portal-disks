@@ -26,6 +26,8 @@ mod linux;
 mod server;
 mod serving;
 mod table;
+#[cfg(all(target_os = "linux", any(test, feature = "testing")))]
+pub mod testing;
 mod tools;
 // Without FUSE, no one asks a view for anything.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
