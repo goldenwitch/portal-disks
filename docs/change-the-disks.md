@@ -390,7 +390,7 @@ Before the server's application restarts the computer:
 
 On Linux, a server can have disks that are files, in a folder that stands for the root of a computer:
 
-```rust
+```rust,ignore-windows
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
