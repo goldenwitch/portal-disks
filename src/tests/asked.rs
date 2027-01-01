@@ -250,7 +250,17 @@ fn what_is_in_the_way_is_said_first() {
             part.protected = Some("no".to_owned());
             part.uses = vec![Use::Mounted("/".to_owned())];
         });
+        disk.uses = vec![Use::Open("a program".to_owned())];
     });
+    // So it is where the disk as a whole is in use.
+    let under = change(&|disk| {
+        of(disk, 2, &|part| part.protected = Some("no".to_owned()));
+        disk.uses = vec![Use::Under("md0".to_owned())];
+    });
+    assert_eq!(
+        under.allows(&format(Some(2), "")),
+        Err(Why::Protected("no".to_owned()))
+    );
     assert_eq!(part.allows(&format(Some(1), "")), Ok(()));
     assert_eq!(
         part.allows(&format(Some(2), "")),
