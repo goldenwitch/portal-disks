@@ -930,3 +930,31 @@ async fn a_part_that_there_is_not_is_not_the_whole_disk() {
     }
     assert!(pair.image() == before);
 }
+
+/// What the journal is asked waits for the other computer, which may never answer: the program can end all the same.
+#[test]
+fn a_program_ends_while_its_journal_is_asked() {
+    let runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = { runtime }.enable_all().build().expect("a runtime");
+    let pair = Pair::new(20);
+    let (asked, asking) = std::sync::mpsc::channel();
+    let held = runtime.block_on(async {
+        let sides = sides_as(&disks::contract(), disks::client::SIDE).await;
+        let (client, serving, _session) = sides.expect("both sides");
+        let serving = pair.server.bindings().run(serving).expect("the server");
+        let journal = ClientJournal::new(serving.kinds());
+        tokio::task::spawn_blocking(move || asked.send(journal.changes()));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // The client's side answers nothing, as its program doesn't run it.
+        (client, serving)
+    });
+    let (ended, ends) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(runtime);
+        ended.send(())
+    });
+    let soon = std::time::Duration::from_secs(20);
+    ends.recv_timeout(soon).expect("the program ends");
+    asking.recv().expect("told").expect_err("no answer");
+    drop(held);
+}

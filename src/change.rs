@@ -171,6 +171,10 @@ impl Disk {
             return Err(Why::OnlyPart);
         }
         if whole {
+            // What is protected often is in use as well, and stopping that wouldn't help.
+            if let Some(why) = self.parts().find_map(|part| part.protected.clone()) {
+                return Err(Why::Protected(why));
+            }
             // Every part has to be free too.
             let mut uses = self
                 .uses
@@ -178,9 +182,6 @@ impl Disk {
                 .chain(self.parts().flat_map(|part| &part.uses));
             if let Some(by) = uses.next() {
                 return Err(Why::InUse(by.clone()));
-            }
-            if let Some(why) = self.parts().find_map(|part| part.protected.clone()) {
-                return Err(Why::Protected(why));
             }
             return self.fits(change, self.length);
         }

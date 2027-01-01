@@ -14,6 +14,10 @@ unsafe_code = "forbid"
 [lints.clippy]
 all = "warn"
 
+[features]
+# A server over a computer that is made up, for the tests of an application (Server::made_up).
+testing = []
+
 [dependencies]
 # Portal Contracts follows its main branch, and Cargo.lock pins the commit, as an application's own
 # does: a rev here would be a source of its own, and two copies.

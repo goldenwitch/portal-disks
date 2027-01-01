@@ -435,6 +435,21 @@ impl<S: Session> ClientJournal<S> {
         }
     }
 
+    /// Asks the client, and waits for what it says. What is asked is a task of the runtime's, which is dropped with it, so that a
+    /// program can end while it waits.
+    fn ask<T: Send + 'static, F: Future<Output = io::Result<T>> + Send + 'static>(
+        &self,
+        asks: impl FnOnce(ServerKinds<S>) -> F,
+    ) -> io::Result<T> {
+        let (tell, told) = std::sync::mpsc::channel();
+        let asking = asks(self.kinds.clone());
+        self.runtime.spawn(async move {
+            let _ = tell.send(asking.await);
+        });
+        let ends = |_| Err(io::Error::other("the program is ending"));
+        told.recv().unwrap_or_else(ends)
+    }
+
     async fn judged<R: contracts_behaviors::typed::Typed>(
         mut said: Awaited<R>,
         judge: impl Fn(R) -> io::Result<()>,
@@ -448,12 +463,8 @@ impl<S: Session> ClientJournal<S> {
 
 impl<S: Session> Journal for ClientJournal<S> {
     fn changes(&self) -> io::Result<Vec<Name>> {
-        self.runtime.block_on(async {
-            let asked = self
-                .kinds
-                .which
-                .open_awaited_when_room(disks::Which, ())
-                .await;
+        self.ask(|kinds| async move {
+            let asked = kinds.which.open_awaited_when_room(disks::Which, ()).await;
             let (mut said, mut names) = (asked.map_err(|refusal| lost(&refusal))?, Vec::new());
             loop {
                 match said.next().await {
@@ -469,9 +480,8 @@ impl<S: Session> Journal for ClientJournal<S> {
     }
 
     fn records(&self, change: Name) -> io::Result<Vec<Vec<u8>>> {
-        self.runtime.block_on(async {
-            let asked = self
-                .kinds
+        self.ask(|kinds| async move {
+            let asked = kinds
                 .recall
                 .open_awaited_when_room(disks::Recall { name: change.0 }, ())
                 .await;
@@ -494,11 +504,11 @@ impl<S: Session> Journal for ClientJournal<S> {
     }
 
     fn add(&self, change: Name, record: &[u8]) -> io::Result<()> {
-        self.runtime.block_on(async {
-            let asked = self
-                .kinds
+        let record = record.into();
+        self.ask(|kinds| async move {
+            let asked = kinds
                 .keep
-                .open_awaited_when_room(disks::Keep { name: change.0 }, record.into())
+                .open_awaited_when_room(disks::Keep { name: change.0 }, record)
                 .await;
             let judge = |said| match said {
                 keep::Received::Safe => Ok(()),
@@ -509,9 +519,8 @@ impl<S: Session> Journal for ClientJournal<S> {
     }
 
     fn erase(&self, change: Name) -> io::Result<()> {
-        self.runtime.block_on(async {
-            let asked = self
-                .kinds
+        self.ask(|kinds| async move {
+            let asked = kinds
                 .erase
                 .open_awaited_when_room(disks::Erase { name: change.0 }, ())
                 .await;

@@ -165,6 +165,16 @@ impl Server {
         Self::of(computer)
     }
 
+    /// A computer that is made up, for an application's tests: its `/sys`, `/proc` and `/dev` are in `folder`, and
+    /// its disks are files. `sys/block` has a folder for each disk, by its name, with these files: `size`, in sectors of
+    /// 512 bytes; and `device/model`, `device/serial`. The disk's bytes are `dev/<name>`. What a change would have
+    /// the system take up, the test puts there.
+    #[cfg(all(feature = "testing", target_os = "linux"))]
+    #[must_use]
+    pub fn made_up(folder: impl Into<PathBuf>) -> Self {
+        Self::of(crate::linux::Linux::at(folder))
+    }
+
     pub(crate) fn of(computer: impl Computer) -> Self {
         Self::with(
             Arc::new(computer),
