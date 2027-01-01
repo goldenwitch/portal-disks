@@ -159,10 +159,17 @@ impl Server {
     #[must_use]
     pub fn new() -> Self {
         #[cfg(target_os = "linux")]
-        let computer = crate::linux::Linux::at("/");
+        return Self::at("/");
         #[cfg(not(target_os = "linux"))]
-        let computer = crate::elsewhere::Elsewhere;
-        Self::of(computer)
+        Self::of(crate::elsewhere::Elsewhere)
+    }
+
+    /// The computer whose `/sys`, `/proc` and `/dev` are under `root`, where a disk can be a file. `sys/block` has a folder for each disk, by
+    /// its name, with `size`, in sectors of 512 bytes, and `device/model` and `device/serial`; and its bytes are `dev/<name>`.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn at(root: impl Into<PathBuf>) -> Self {
+        Self::of(crate::linux::Linux::at(root))
     }
 
     pub(crate) fn of(computer: impl Computer) -> Self {

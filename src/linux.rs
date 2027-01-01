@@ -420,6 +420,10 @@ impl Computer for Linux {
     }
 
     fn take_up(&self, name: &str) -> bool {
+        // The system has parts of devices alone, and a disk can be a file.
+        if self.device(name).is_file() {
+            return true;
+        }
         // Other programs look at a disk that has changed too, and can be in the way for a moment.
         for again in 0..30 {
             if again > 0 {

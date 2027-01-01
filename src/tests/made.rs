@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::{MIB, listed};
-use crate::testing::MadeUp;
+use crate::linux::Linux;
 use crate::{Disk, Has, Holds, NotListed, Part, Server, Space, Table, Use};
 
 pub(super) struct Computer(tempfile::TempDir);
@@ -101,7 +101,7 @@ impl Computer {
     }
 
     async fn list(&self) -> Result<Vec<Disk>, NotListed> {
-        listed(&Server::of(MadeUp::at(self.0.path()))).await
+        listed(&Server::of(Linux::at(self.0.path()))).await
     }
 
     pub(super) async fn only(&self) -> Disk {
@@ -757,7 +757,7 @@ fn where_the_system_has_a_part_is_known() {
     computer.disk("sda", 10, "x");
     computer.part("sda", "sda1", MIB, "8:1");
     computer.put("sys/block/sda/sda1/size", "4096\n");
-    let disks = MadeUp::at(computer.path()).disks().expect("read");
+    let disks = Linux::at(computer.path()).disks().expect("read");
     let parts: Vec<_> = disks[0]
         .parts
         .iter()
