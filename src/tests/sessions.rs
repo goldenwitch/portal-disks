@@ -9,7 +9,6 @@ use contracts_portal::memory::Memory;
 
 use super::MIB;
 use super::made::{Computer, parts, text, tool};
-use crate::linux::Linux;
 use crate::{
     Change, Client, ClientJournal, Disk, FolderJournal, Format, Is, Journal as _, Name,
     NotAnswered, Outcome, Said, Server, Why, disks,
@@ -44,7 +43,7 @@ impl Pair {
         let disk = computer.disk("sda", mib, "ata1/x");
         computer.put("sys/block/sda/serial", "S1");
         let kept = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("a folder");
-        let server = Server::of(Linux::at(computer.path()));
+        let server = Server::at(computer.path());
         Self {
             computer,
             disk,
@@ -387,7 +386,7 @@ async fn one_that_is_no_longer_followed_makes_room_for_another() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_servers_application_says_what_is_protected_and_how_much_is_held_back() {
     let mut pair = Pair::new(60);
-    let linux = || Server::of(Linux::at(pair.computer.path()));
+    let linux = || Server::at(pair.computer.path());
     let protecting = linux().protecting(|disk, part| match part {
         Some(part) => (part.number == 2).then(|| "it is ours".to_owned()),
         None => (disk.serial == "S2").then(|| "all of it is ours".to_owned()),
