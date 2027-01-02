@@ -168,7 +168,9 @@ mod on_linux {
                     .args(["-c", command])
                     .current_dir(files.folder())
                     .status()?;
+                // Opened again at once, the server isn't in its own way.
                 drop(files);
+                drop(client.files(&target, which(part)?).await?);
                 // It returns once the files are closed.
                 server.close().await;
                 ran.success()

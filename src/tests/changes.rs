@@ -3033,3 +3033,19 @@ async fn only_what_a_change_touches_is_waited_for() {
         fs::remove_file(&open).expect("closed");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_was_cut_off_waits_while_files_are_open() {
+    let mut bench = Bench::new(40);
+    assert_eq!(bench.make(make(2, 30, Some(Format::Ext4))).await, DONE);
+    let name = bench
+        .cut_in_the_last_step(Change::Delete { number: 1 })
+        .await;
+    let look = Arc::new(crate::look::Look::new(bench.disk().await.target(), 1));
+    bench.changer.looks().push(look.clone());
+    let went = bench.go_on(name, Way::Finish).await;
+    let held = Why::InUse(Use::Held);
+    assert!(matches!(went, Outcome::CutOff(CutOff { why, .. }) if why == held));
+    bench.changer.looked(&look);
+    assert_eq!(bench.go_on(name, Way::Finish).await, DONE);
+}

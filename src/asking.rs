@@ -222,6 +222,7 @@ impl<S: Session> Drop for Asked<S> {
 /// The files of a part, which are open on the server. They are closed as this is dropped.
 pub struct Files<S: Session> {
     folder: String,
+    is_current: bool,
     said: Awaited<look::Received>,
     _asked: Asked<S>,
 }
@@ -231,6 +232,13 @@ impl<S: Session> Files<S> {
     #[must_use]
     pub fn folder(&self) -> &str {
         &self.folder
+    }
+
+    /// Whether the files that were saved last are there. They can be missing from an NTFS whose Windows lost its power, where the server
+    /// couldn't apply its log.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.is_current
     }
 
     /// Returns once they are closed, though this is held: the server is to restart, or the session is over.
@@ -438,6 +446,10 @@ impl<S: Session> Client<S> {
         target: &Target,
         number: Option<u64>,
     ) -> Result<Files<S>, NotAnswered> {
+        // 0 stands for the disk as a whole.
+        if number == Some(0) {
+            return Err(NotAnswered::Refused(Why::NoPart));
+        }
         let asked = disks::Look {
             target: target.to_bytes(),
             number: number.unwrap_or(0),
@@ -447,12 +459,14 @@ impl<S: Session> Client<S> {
         let asked = Asked(self.kinds().clone(), said.id());
         let mut files = Files {
             folder: String::new(),
+            is_current: false,
             said,
             _asked: asked,
         };
         match files.said.next().await {
             Next::Received(look::Received::Seen(it)) => {
                 files.folder = it.folder;
+                files.is_current = it.current;
                 Ok(files)
             }
             Next::Received(look::Received::NotSeen(it)) => {

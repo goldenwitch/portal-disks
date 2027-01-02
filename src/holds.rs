@@ -204,6 +204,16 @@ fn filesystem(start: &[u8]) -> Option<Found> {
     None
 }
 
+/// Whether a filesystem that starts so has some of it on other disks: a Btrfs of several, or an ext that keeps its log elsewhere.
+pub(crate) fn is_spread(start: &[u8]) -> bool {
+    let (ext, btrfs) = (&start[1024..2048], &start[65536..]);
+    if u16_at(ext, 56) == 0xEF53 {
+        let (has_log, log) = (u32_at(ext, 92) & 0x4 != 0, u32_at(ext, 224));
+        return has_log && log == 0;
+    }
+    btrfs[64..].starts_with(b"_BHRfS_M") && u64_at(btrfs, 136) != 1
+}
+
 /// An ext2, ext3 or ext4 filesystem, by its superblock.
 fn ext(superblock: &[u8]) -> Found {
     let (compatible, incompatible, read_only) = (

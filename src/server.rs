@@ -55,6 +55,9 @@ pub struct UnderWay {
 /// How long a disk has to be read. One that takes longer is listed as not read.
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// How long files have to be closed before a restart.
+const TO_CLOSE: Duration = Duration::from_secs(10);
+
 /// How long it can take to find out whether a Windows is asleep on a disk. A listing is good without it, and says then that it can't tell.
 const TO_WAKE: Duration = Duration::from_secs(5);
 
@@ -186,7 +189,12 @@ impl Server {
         )
     }
 
-    fn with(computer: Arc<dyn Computer>, protects: Protects, most: u64, among: PathBuf) -> Self {
+    pub(crate) fn with(
+        computer: Arc<dyn Computer>,
+        protects: Protects,
+        most: u64,
+        among: PathBuf,
+    ) -> Self {
         let changer = Changer::new(computer.clone(), protects.clone(), most, among.clone());
         Self {
             computer,
@@ -245,8 +253,19 @@ impl Server {
     /// under way, so that the computer can restart.
     pub async fn close(&self) {
         self.changer.close();
-        let changer = self.changer.clone();
-        let _ = tokio::task::spawn_blocking(move || changer.stop_looking()).await;
+        let looks = self.changer.looks().clone();
+        let closing = looks.into_iter().map(|look| {
+            let changer = self.changer.clone();
+            tokio::task::spawn_blocking(move || changer.looked(&look))
+        });
+        let closing: Vec<_> = closing.collect();
+        // One on a disk that doesn't answer can't be closed, and keeps no computer from restarting.
+        let _ = tokio::time::timeout(TO_CLOSE, async {
+            for closes in closing {
+                let _ = closes.await;
+            }
+        })
+        .await;
         while !self.changer.under_way().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

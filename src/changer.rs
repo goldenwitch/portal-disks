@@ -17,7 +17,7 @@ use crate::engine::{
     self, Device, Erasing, Far, Piece, Record, STRETCH, State, Step, Stopped, Way, tell,
 };
 use crate::journal::{Journal, Name};
-use crate::look::Look;
+use crate::look::{Look, Opened};
 use crate::server::{Computer, listed, words};
 use crate::serving::channel;
 use crate::tools::Refused;
@@ -395,46 +395,44 @@ impl Changer {
         self.under_way().iter().for_each(|(_, work)| work.stop());
     }
 
-    fn looks(&self) -> MutexGuard<'_, Vec<Arc<Look>>> {
+    /// The files that are open, or about to be.
+    pub(crate) fn looks(&self) -> MutexGuard<'_, Vec<Arc<Look>>> {
         self.looks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Opens the files of a part for a client, and gives the folder that they are in.
-    pub(crate) fn look(&self, look: &Arc<Look>) -> Result<PathBuf, Why> {
+    /// Opens the files of a part for a client.
+    pub(crate) fn look(&self, look: &Arc<Look>) -> Result<Opened, Why> {
         self.looks().push(look.clone());
-        let went = if self.closing.load(Ordering::Relaxed) {
-            Err(Why::Stopped)
-        } else {
-            look.open(self)
-        };
+        let went = self.wait_for_looks(look).and_then(|()| look.open(self));
         went.inspect_err(|_| self.looked(look))
+    }
+
+    /// Waits until each look on the same disk that no one wants any more has let go of its part, which takes a moment.
+    fn wait_for_looks(&self, look: &Look) -> Result<(), Why> {
+        let is_left = |other: &Arc<Look>| other.is_stopped() && other.target.is_same(&look.target);
+        loop {
+            if look.is_stopped() || self.closing.load(Ordering::Relaxed) {
+                return Err(Why::Stopped);
+            }
+            if !self.looks().iter().any(is_left) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Closes what `look` opened, which can take a moment.
     pub(crate) fn looked(&self, look: &Arc<Look>) {
         look.close();
-        // A change can begin there only once it is closed.
+        // Nothing of it is left only now, so a change or another look there can begin.
         self.looks().retain(|other| !Arc::ptr_eq(other, look));
     }
 
-    /// Closes all files that are open, which can take a moment.
-    pub(crate) fn stop_looking(&self) {
-        let looks = self.looks().clone();
-        looks.iter().for_each(|look| self.looked(look));
-    }
-
-    /// Whether the files of anything that a change touches are open.
-    fn is_looked_at(&self, disk: &Disk, change: &Change) -> bool {
-        let place = match change {
-            _ if is_of_all(change) => Some((0, u64::MAX)),
-            Change::Make { start, length, .. } => Some((*start, start.saturating_add(*length))),
-            _ => number_of(change)
-                .and_then(|number| disk.part(number))
-                .map(|part| (part.start, part.start.saturating_add(part.length))),
-        };
+    /// Whether files are open that are between these places on a disk.
+    fn is_looked_at(&self, disk: &Disk, from: u64, to: u64) -> bool {
         let looks = self.looks();
         let mut looks = looks.iter().filter(|look| disk.is(&look.target));
-        place.is_some_and(|(from, to)| looks.any(|look| look.touches(from, to)))
+        looks.any(|look| look.touches(from, to))
     }
 
     /// Whether a change to a disk is under way.
@@ -800,7 +798,12 @@ impl Changer {
     ) -> Result<Box<dyn Send>, Why> {
         let Found { listed, .. } = found;
         listed.allows(change)?;
-        if self.is_looked_at(listed, change) {
+        // What is free has no files.
+        let place = number_of(change)
+            .and_then(|number| listed.part(number))
+            .map(|part| (part.start, part.start.saturating_add(part.length)))
+            .or(is_of_all(change).then_some((0, u64::MAX)));
+        if place.is_some_and(|(from, to)| self.is_looked_at(listed, from, to)) {
             return Err(Why::InUse(Use::Held));
         }
         if let Some(part) = number_of(change).and_then(|number| listed.part(number)) {
@@ -1391,6 +1394,10 @@ impl Changer {
         };
         if self.is_busy(name, &found.listed) {
             return Err(Why::Busy);
+        }
+        // It can have been cut off on the way from one length to another, so what is open anywhere on the disk counts.
+        if self.is_looked_at(&found.listed, 0, u64::MAX) {
+            return Err(Why::InUse(Use::Held));
         }
         if let State::Ready { step, .. } = &state {
             // After a program has ended, the system can give back what the disk doesn't have yet.

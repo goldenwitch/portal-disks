@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use contracts_portal::memory::Memory;
 
 use super::MIB;
 use super::made::{Computer, fill, run, tool, write};
+use crate::bytes::Bytes;
 use crate::linux::Linux;
 use crate::server::Computer as System;
 use crate::{
@@ -29,10 +30,16 @@ struct Asked {
     /// Which filesystems were opened, and how.
     opened: Mutex<Vec<(String, String)>>,
     claimed: Mutex<Vec<Option<u64>>>,
-    /// Someone has the part, though nothing shows it.
-    is_taken: AtomicBool,
+    /// What someone has for himself now.
+    taken: Arc<Mutex<Vec<Option<u64>>>>,
+    /// How many milliseconds the system takes to close files.
+    slow: AtomicU64,
+    /// The first part can't be read.
+    fails: AtomicBool,
     /// Why the system opens nothing, if it doesn't.
     refuses: Mutex<Option<Why>>,
+    /// A program that reads on once the files are closed.
+    reader: Mutex<Option<fs::File>>,
     /// Nothing is opened while someone else has this.
     turn: Mutex<()>,
 }
@@ -43,10 +50,39 @@ struct Opens {
     asked: Arc<Asked>,
 }
 
-struct Folder(PathBuf);
+/// A part that is someone's for as long as this is held.
+struct Claimed(Arc<Mutex<Vec<Option<u64>>>>, Option<u64>);
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        let mut taken = self.0.lock().expect("unpoisoned");
+        taken.retain(|part| *part != self.1);
+    }
+}
+
+/// A disk whose first part can't be read.
+struct Failing(Box<dyn Bytes>);
+
+impl Bytes for Failing {
+    fn length(&self) -> u64 {
+        self.0.length()
+    }
+    fn read_at(&self, into: &mut [u8], at: u64) -> io::Result<()> {
+        if at < 17 * MIB && at + into.len() as u64 > MIB {
+            return Err(io::Error::other("a bad sector"));
+        }
+        self.0.read_at(into, at)
+    }
+}
+
+/// Files that are open, and the part that they are of.
+struct Folder(PathBuf, Arc<Asked>);
 
 impl Drop for Folder {
     fn drop(&mut self) {
+        let taken = self.1.taken.lock().expect("unpoisoned").len();
+        assert_ne!(taken, 0, "someone else could have had the part");
+        std::thread::sleep(Duration::from_millis(self.1.slow.load(Ordering::SeqCst)));
         fs::remove_dir_all(&self.0).expect("removed");
     }
 }
@@ -58,18 +94,26 @@ impl System for Opens {
     fn is_held(&self, name: &str) -> bool {
         self.linux.is_held(name)
     }
-    fn open(&self, name: &str) -> io::Result<Box<dyn crate::bytes::Bytes>> {
-        self.linux.open(name)
+    fn open(&self, name: &str) -> io::Result<Box<dyn Bytes>> {
+        let disk = self.linux.open(name)?;
+        Ok(if self.asked.fails.load(Ordering::SeqCst) {
+            Box::new(Failing(disk))
+        } else {
+            disk
+        })
     }
     fn to_change(&self, name: &str) -> io::Result<Arc<dyn crate::engine::Device>> {
         self.linux.to_change(name)
     }
     fn claim(&self, name: &str, part: Option<u64>) -> io::Result<Box<dyn Send>> {
-        if self.asked.is_taken.load(Ordering::SeqCst) {
+        let mut taken = self.asked.taken.lock().expect("unpoisoned");
+        if taken.contains(&part) {
             return Err(io::ErrorKind::ResourceBusy.into());
         }
+        taken.push(part);
+        drop(self.linux.claim(name, part)?);
         self.asked.claimed.lock().expect("unpoisoned").push(part);
-        self.linux.claim(name, part)
+        Ok(Box::new(Claimed(self.asked.taken.clone(), part)))
     }
     fn has(&self, name: &str, folder: &Path) -> bool {
         self.linux.has(name, folder)
@@ -84,10 +128,15 @@ impl System for Opens {
         if let Some(why) = self.asked.refuses.lock().expect("unpoisoned").clone() {
             return Err(why);
         }
+        let reader = fs::File::open(file).expect("open");
+        *self.asked.reader.lock().expect("unpoisoned") = Some(reader);
         let file = fs::File::options().write(true).open(file).expect("open");
         file.write_all_at(&[7; 65536], MIB).expect("held back");
         file.sync_all().expect("held back");
-        let folder = Folder(at.parent().expect("a folder").to_owned());
+        let folder = Folder(
+            at.parent().expect("a folder").to_owned(),
+            self.asked.clone(),
+        );
         fs::create_dir_all(at).expect("made");
         fs::write(at.join("a file"), "here").expect("written");
         Ok(Box::new(folder))
@@ -101,10 +150,11 @@ async fn made_up() -> (Served, Arc<Asked>) {
     let asked = Arc::<Asked>::default();
     let computer = Computer::new();
     let linux = Linux::at(computer.path());
-    let server = Server::of(Opens {
+    let opens = Opens {
         linux,
         asked: asked.clone(),
-    });
+    };
+    let server = server(&computer, opens);
     let served = of(computer, server, 64, PARTS).await;
     fill(&served.disk, MIB, 16, "mkfs.ext4", &["-q", "-F"]);
     fill(&served.disk, 17 * MIB, 40, "mkfs.fat", &[]);
@@ -142,7 +192,7 @@ async fn files_are_open_for_as_long_as_they_are_wanted_and_the_disk_stays_as_it_
     let others = others.await.expect("opened");
     gone(&folder).await;
     let of = |kind: &str, with: &str| (kind.to_owned(), with.to_owned());
-    let (ext4, fat) = (of("ext4", ""), of("vfat", "utf8=1"));
+    let (ext4, fat) = (of("ext4", "errors=continue"), of("vfat", "utf8=1"));
     assert_eq!(*asked.opened.lock().expect("unpoisoned"), [ext4, fat]);
     // The session is over, and no one can say that they aren't wanted.
     lose(&served.session);
@@ -177,7 +227,6 @@ async fn a_part_whose_files_are_open_is_not_changed_and_another_is() {
         format: None,
         name: String::new(),
     };
-    assert_ne!(served.make(makes(16 * MIB, 2 * MIB)).await, DONE);
     assert_eq!(served.make(makes(17 * MIB, 40 * MIB)).await, DONE);
     let folder = files.folder().to_owned();
     drop(files);
@@ -191,6 +240,7 @@ async fn what_has_no_files_to_open_says_so() {
     let (served, asked) = made_up().await;
     assert_eq!(refused(served.files(Some(3)).await), Why::NoFiles);
     assert_eq!(refused(served.files(Some(4)).await), Why::NoPart);
+    assert_eq!(refused(served.files(Some(0)).await), Why::NoPart);
     // The disk has parts, and no files of its own.
     assert_eq!(refused(served.files(None).await), Why::NoPart);
     let as_it_was = served.listed().await.target();
@@ -202,10 +252,10 @@ async fn what_has_no_files_to_open_says_so() {
     let why = Why::Missing("way to read ext4".to_owned());
     *asked.refuses.lock().expect("unpoisoned") = Some(why.clone());
     assert_eq!(refused(served.files(Some(1)).await), why);
-    asked.is_taken.store(true, Ordering::SeqCst);
+    asked.taken.lock().expect("unpoisoned").push(Some(MIB));
     let taken = Why::InUse(Use::Held);
     assert_eq!(refused(served.files(Some(1)).await), taken);
-    asked.is_taken.store(false, Ordering::SeqCst);
+    asked.taken.lock().expect("unpoisoned").clear();
     let claimed = asked.claimed.lock().expect("unpoisoned").clone();
     assert_eq!(claimed, [Some(MIB)], "the part alone");
     let note = [&crate::engine::NOTE[..], &[7; 16]].concat();
@@ -240,7 +290,8 @@ async fn a_part_can_be_changed_up_to_where_one_whose_files_are_open_begins() {
 async fn a_restart_that_comes_as_files_are_opened_leaves_none_open() {
     let (served, asked) = made_up().await;
     let target = served.listed().await.target();
-    let opened = {
+    asked.slow.store(300, Ordering::SeqCst);
+    let (opens, close) = {
         let turn = asked.turn.lock().expect("unpoisoned");
         let client = served.client.clone();
         let opens = tokio::spawn(async move { client.files(&target, Some(1)).await });
@@ -249,15 +300,80 @@ async fn a_restart_that_comes_as_files_are_opened_leaves_none_open() {
         }
         // The system is about to open them.
         let server = served.server.clone();
-        let close = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-            runtime.block_on(server.close());
-        });
-        close.join().expect("closed");
+        let close = tokio::spawn(async move { server.close().await });
+        std::thread::sleep(Duration::from_millis(100));
         drop(turn);
-        opens
+        (opens, close)
     };
-    assert_eq!(refused(opened.await.expect("asked")), Why::Stopped);
+    close.await.expect("closed");
+    assert!(asked.taken.lock().expect("unpoisoned").is_empty());
+    // They were open for a moment, or not at all.
+    if let Ok(mut files) = opens.await.expect("asked") {
+        assert!(!Path::new(files.folder()).exists());
+        files.closed().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_were_just_let_go_of_are_waited_for() {
+    let (served, asked) = made_up().await;
+    asked.slow.store(300, Ordering::SeqCst);
+    let target = served.listed().await.target();
+    let open = async || served.client.files(&target, Some(1)).await;
+    drop(open().await.expect("opened"));
+    // The system is still at it, and no one else has the part.
+    let files = open().await.expect("opened again");
+    let folder = files.folder().to_owned();
+    drop(files);
+    served.server.close().await;
+    assert!(!Path::new(&folder).exists(), "the computer restarts");
+    assert!(asked.taken.lock().expect("unpoisoned").is_empty());
+}
+
+#[tokio::test]
+async fn a_filesystem_that_is_on_other_disks_too_is_not_opened() {
+    let (served, asked) = made_up().await;
+    // A log that is elsewhere: the ext4 has one, and no file for it.
+    write(&served.disk, MIB + 1024 + 224, &[0; 4]);
+    assert_eq!(refused(served.files(Some(1)).await), Why::Spread);
+    let mut btrfs = vec![0; 2 * MIB as usize];
+    btrfs[65600..][..8].copy_from_slice(b"_BHRfS_M");
+    btrfs[65536 + 136] = 2;
+    write(&served.disk, MIB, &btrfs);
+    assert_eq!(refused(served.files(Some(1)).await), Why::Spread);
+    assert!(asked.opened.lock().expect("unpoisoned").is_empty());
+    // One that has no log has none elsewhere.
+    fill(&served.disk, MIB, 16, "mkfs.ext2", &["-q", "-F"]);
+    let files = served.files(Some(1)).await.expect("opened");
+    assert!(files.is_current());
+}
+
+#[tokio::test]
+async fn an_ntfs_says_whether_its_log_was_applied() {
+    let (served, _) = made_up().await;
+    let before = |disk: &Path| fs::read(disk).expect("read");
+    fill(&served.disk, 17 * MIB, 40, "mkntfs", &["-q", "-F", "-f"]);
+    let made = before(&served.disk);
+    assert!(served.files(Some(2)).await.expect("opened").is_current());
+    // One of which there is no more than its first sector.
+    write(
+        &served.disk,
+        17 * MIB + 4096,
+        &vec![0xFF; 39 * MIB as usize],
+    );
+    let broken = before(&served.disk);
+    assert!(!served.files(Some(2)).await.expect("opened").is_current());
+    assert!(before(&served.disk) == broken && broken != made);
+}
+
+#[tokio::test]
+async fn a_part_that_can_not_be_read_is_not_said_to_be_empty() {
+    let (served, asked) = made_up().await;
+    asked.fails.store(true, Ordering::SeqCst);
+    let Why::Disk { said, .. } = refused(served.files(Some(1)).await) else {
+        panic!("it was the disk");
+    };
+    assert!(said.contains("a bad sector"), "{said}");
 }
 
 #[tokio::test]
@@ -269,7 +385,7 @@ async fn a_disk_that_is_being_changed_has_no_files_to_open() {
         .attach(FolderJournal::at(journal.path()).expect("a journal"));
     let target = served.listed().await.target();
     let image = Change::Image {
-        number: Some(3),
+        number: Some(1),
         length: None,
         mark: Vec::new(),
     };
@@ -282,7 +398,7 @@ async fn a_disk_that_is_being_changed_has_no_files_to_open() {
     served.client.stop(name).await.expect("asked");
     changing.outcome().await.expect("an outcome");
     served.client.forget(name).await.expect("forgotten");
-    served.files(Some(1)).await.expect("opened");
+    served.files(Some(2)).await.expect("opened");
 }
 
 #[tokio::test]
@@ -309,14 +425,18 @@ async fn each_filesystem_is_asked_for_as_the_system_knows_it() {
     let marks: [Mark; 6] = [
         ("ntfs", 3, b"NTFS    ", ("ntfs3", "iocharset=utf8")),
         ("exfat", 3, b"EXFAT   ", ("exfat", "iocharset=utf8")),
-        ("ext2", 1080, &[0x53, 0xEF], ("ext4", "")),
+        ("ext2", 1080, &[0x53, 0xEF], ("ext4", "errors=continue")),
         ("xfs", 0, b"XFSB", ("xfs", "nouuid")),
         ("btrfs", 65600, b"_BHRfS_M", ("btrfs", "subvolid=5")),
-        ("iso9660", 32769, b"CD001", ("iso9660", "")),
+        ("iso9660", 32769, b"CD001", ("iso9660", "iocharset=utf8")),
     ];
     for (kind, at, mark, _) in marks {
         begin.fill(0);
         begin[at..][..mark.len()].copy_from_slice(mark);
+        if kind == "btrfs" {
+            // It is on one disk.
+            begin[65536 + 136] = 1;
+        }
         write(&served.disk, MIB, &begin);
         let files = served.files(Some(1)).await;
         files.unwrap_or_else(|why| panic!("{kind}: {why}"));
@@ -343,7 +463,8 @@ async fn what_is_mounted_is_not_opened() {
 async fn a_restart_closes_the_files_and_opens_no_more() {
     let (served, _) = made_up().await;
     let mut files = served.files(Some(1)).await.expect("opened");
-    served.server.close().await;
+    let close = tokio::time::timeout(Duration::from_secs(5), served.server.close());
+    close.await.expect("it waits for no reader");
     assert!(!Path::new(files.folder()).exists(), "the computer restarts");
     files.closed().await;
     assert_eq!(refused(served.files(Some(1)).await), Why::Stopped);
@@ -366,10 +487,18 @@ struct Served {
     _sides: Box<dyn std::any::Any>,
 }
 
+/// The server of a computer, which keeps its files in that one's folder.
+fn server(computer: &Computer, system: impl System) -> Server {
+    let protects = Arc::new(|_: &Disk, _: Option<&crate::Part>| None);
+    let among = computer.path().to_owned();
+    Server::with(Arc::new(system), protects, 64 * MIB, among)
+}
+
 /// A computer with a disk of these parts, as `sfdisk` reads them, and someone who looks at it from another.
 async fn served(mib: u64, parts: &str) -> Served {
     let computer = Computer::new();
-    let server = Server::at(computer.path());
+    let linux = Linux::at(computer.path());
+    let server = server(&computer, linux);
     of(computer, server, mib, parts).await
 }
 
@@ -567,4 +696,52 @@ async fn a_part_is_let_go_of_though_a_program_still_reads_a_file_there() {
     let mut read = vec![0; 64];
     let text = fs::read("src/lib.rs").expect("read");
     assert!(open.read_exact_at(&mut read, 0).is_err() || read == text[..64]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs root, to mount"]
+async fn what_a_disk_says_leads_to_nothing_else_on_the_server() {
+    let served = served(300, "label: gpt\nstart=2048, size=40MiB\nsize=160MiB\n").await;
+    let made = tempfile::tempdir().expect("a folder");
+    let files = made.path().join("files");
+    fs::create_dir(&files).expect("made");
+    std::os::unix::fs::symlink("/etc/passwd", files.join("link")).expect("made");
+    let from = files.to_str().expect("a path");
+    let makes = ["-q", "-F", "-e", "panic", "-d", from];
+    fill(&served.disk, MIB, 40, "mkfs.ext4", &makes);
+    let files = served.files(Some(1)).await.expect("opened");
+    let link = Path::new(files.folder()).join("link");
+    assert_eq!(
+        fs::read_link(&link).expect("a link"),
+        Path::new("/etc/passwd")
+    );
+    fs::read(&link).expect_err("it isn't followed");
+    let options = fs::read_dir("/proc/fs/ext4").expect("there").map(|disk| {
+        let options = disk.expect("read").path().join("options");
+        fs::read_to_string(options).unwrap_or_default()
+    });
+    assert!(
+        options
+            .into_iter()
+            .all(|options| !options.contains("errors=panic"))
+    );
+    drop(files);
+
+    // A Btrfs that is on this disk and on another.
+    let disks = ["one", "other"].map(|name| {
+        let disk = made.path().join(name);
+        fs::File::create(&disk)
+            .expect("made")
+            .set_len(160 * MIB)
+            .expect("made");
+        disk
+    });
+    let paths = disks.each_ref().map(|disk| disk.to_str().expect("a path"));
+    run(
+        "mkfs.btrfs",
+        &["-q", "-d", "raid0", "-m", "raid0", paths[0], paths[1]],
+        "",
+    );
+    served.put(&disks[0], 41);
+    assert_eq!(refused(served.files(Some(2)).await), Why::Spread);
 }

@@ -14,18 +14,22 @@ use crate::disk::{Disk, Has, Holds, Use};
 use crate::journal::Name;
 use crate::server::{ReadOnly, listed};
 use crate::view::{InUse, View};
+use crate::{Format, holds};
+
+/// How much of the start of a filesystem says where the rest of it is.
+const START: u64 = 128 << 10;
 
 /// What the system calls a filesystem, and how it is asked to open one. So a Btrfs has all its subvolumes, an XFS can be a copy of one that is
-/// open, and a name can have any letter.
+/// open, and a name can have any letter. An ext filesystem can ask for the whole computer to stop at an error, and isn't heeded.
 fn known_as(kind: &str) -> Option<(&'static str, &'static str)> {
     Some(match kind {
         "ntfs" => ("ntfs3", "iocharset=utf8"),
         "exfat" => ("exfat", "iocharset=utf8"),
         "fat" => ("vfat", "utf8=1"),
-        "ext2" | "ext3" | "ext4" => ("ext4", ""),
+        "ext2" | "ext3" | "ext4" => ("ext4", "errors=continue"),
         "xfs" => ("xfs", "nouuid"),
         "btrfs" => ("btrfs", "subvolid=5"),
-        "iso9660" => ("iso9660", ""),
+        "iso9660" => ("iso9660", "iocharset=utf8"),
         _ => return None,
     })
 }
@@ -47,6 +51,13 @@ impl Files {
     }
 }
 
+/// Where files are open.
+pub(crate) struct Opened {
+    pub(crate) folder: PathBuf,
+    /// Whether the files that were saved last are there.
+    pub(crate) is_current: bool,
+}
+
 /// One that a client asked for, until no one wants it.
 pub(crate) struct Look {
     pub(crate) target: Target,
@@ -55,6 +66,7 @@ pub(crate) struct Look {
     stop: AtomicBool,
     /// Where it starts on the disk, and how long it is, once that is known.
     place: Mutex<Option<(u64, u64)>>,
+    /// Whoever opens or closes them has this until that is over.
     files: Mutex<Option<Files>>,
     /// Told as the server closes it.
     pub(crate) closed: Notify,
@@ -86,23 +98,27 @@ impl Look {
             .is_none_or(|(start, length)| start < to && from < start.saturating_add(length))
     }
 
-    /// Closes the files, or has them not opened. It can take a moment.
+    /// Closes the files, or has them not opened. Nothing of it is left once this returns, whoever closed them.
     pub(crate) fn close(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        let files = self.files().take();
-        if let Some(files) = files {
+        let mut files = self.files();
+        if let Some(files) = files.take() {
             files.close();
         }
         self.closed.notify_one();
     }
 
-    fn is_stopped(&self) -> bool {
+    pub(crate) fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// Opens the files, and gives the folder that they are in.
-    pub(crate) fn open(&self, changer: &Changer) -> Result<PathBuf, Why> {
+    /// Opens the files.
+    pub(crate) fn open(&self, changer: &Changer) -> Result<Opened, Why> {
+        let mut open = self.files();
         let (disk, name) = self.find(changer)?;
+        if changer.is_changing(&disk) {
+            return Err(Why::Busy);
+        }
         let (place, has, uses) = match (&disk.has, self.number) {
             (Has::Whole(has), 0) => ((0, disk.length), has, &[][..]),
             (_, number) => {
@@ -118,14 +134,14 @@ impl Look {
         let (kind, with) = match has {
             Holds::Filesystem { kind, .. } => known_as(kind),
             Holds::CutOff(_) => return Err(Why::Busy),
+            Holds::Unread(said) => {
+                let (at, said) = (place.0, said.clone());
+                return Err(Why::Disk { at, said });
+            }
             _ => None,
         }
         .ok_or(Why::NoFiles)?;
         *self.place() = Some(place);
-        // Looked at only now, so a change that begins meanwhile sees this, or this sees it.
-        if changer.is_changing(&disk) {
-            return Err(Why::Busy);
-        }
         let computer = changer.computer();
         let claimed = computer.claim(&name, (self.number != 0).then_some(place.0));
         let claimed = claimed.map_err(|error| match error.kind() {
@@ -134,13 +150,29 @@ impl Look {
         })?;
         let read = computer.open(&name).map_err(|error| disk_failed(&error))?;
         let read = Arc::new(ReadOnly(Arc::from(read)));
-        let view = changer.view_of(read, place, InUse::all())?;
+        let shown = || changer.view_of(read.clone(), place, InUse::all());
+        let mut view = shown()?;
+        // The system would open the other disks itself, and write to them.
+        let mut start = view.first(START)?;
+        start.resize(START as usize, 0);
+        if holds::is_spread(&start) {
+            return Err(Why::Spread);
+        }
+        // The system itself leaves the log of an NTFS that is only read, and applies those of the others.
+        let is_current = kind != "ntfs3" || Format::apply_log(&view.file(), &self.stop).is_ok();
+        if !is_current {
+            // What was applied of it can make no sense without the rest.
+            view.end();
+            view = shown()?;
+        }
+        if self.is_stopped() {
+            return Err(Why::Stopped);
+        }
         let folder = changer
             .among()
             .join(format!("portal-disks-{}", Name::new()))
             .join("files");
-        let mounted = computer.mount(&view.file(), kind, with, &folder);
-        let mounted = match mounted {
+        let mounted = match computer.mount(&view.file(), kind, with, &folder) {
             Ok(mounted) => mounted,
             Err(why) => {
                 let why = view.failed().map_or(why, Why::from);
@@ -148,18 +180,12 @@ impl Look {
                 return Err(why);
             }
         };
-        let files = Files {
+        *open = Some(Files {
             mounted,
             view,
             claimed,
-        };
-        let mut open = self.files();
-        if self.is_stopped() {
-            files.close();
-            return Err(Why::Stopped);
-        }
-        *open = Some(files);
-        Ok(folder)
+        });
+        Ok(Opened { folder, is_current })
     }
 
     /// The disk as it is now, if it is as the client saw it, with the system's name for it. It is read, and never open to be written to.
@@ -254,8 +280,12 @@ pub(crate) mod linux {
             _ => Why::Tool(format!("its files can't be opened: {error}")),
         };
         let with = std::ffi::CString::new(with).expect("no zero");
-        let flags =
-            MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+        // A link there can lead out of it, to a file of this computer.
+        let flags = MountFlags::RDONLY
+            | MountFlags::NOSUID
+            | MountFlags::NODEV
+            | MountFlags::NOEXEC
+            | MountFlags::NOSYMFOLLOW;
         let went = create(at).and_then(|()| {
             rustix::mount::mount(&device, at, kind, flags, Some(&*with)).map_err(io::Error::from)
         });

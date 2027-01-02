@@ -58,9 +58,18 @@ Without the log, the files that were saved last would be missing. So the system 
 the log is applied: what the system writes there is [held back](vocabulary.md), and goes nowhere. The server has the
 disk itself open only to be read.
 
-What is in use, or is being changed, isn't opened. While a part's files are open, no change touches that part. A
-program can still read one of the files as they are closed. The server doesn't wait for it: nothing more is read from
-the disk, and the program's next read fails.
+The system leaves the log of an NTFS filesystem that is only read, so the server has a tool apply it to the view
+first. Where the tool can't, the files are opened without it, and the client is told that the newest can be missing.
+
+**A filesystem that is on other disks too isn't opened,** such as a Btrfs of several disks, or an ext4 that keeps its
+log on another. The system would open those disks itself, and write to them.
+
+**What is on the disk isn't trusted.** Links aren't followed, as one can lead to a file of the server's. Nothing is
+run, nothing stands for a device, and an error in the filesystem stops no computer, whatever the filesystem asks for.
+
+What is in use, or is being changed, isn't opened. While a part's files are open, no change touches that part, and no
+change to that disk that was cut off goes on. A program can still read one of the files as they are closed. The server
+doesn't wait for it: the program is given nothing more from the disk.
 
 ## Changes
 
@@ -241,7 +250,8 @@ replaced](changes.md#erasing).
 - A server MUST NOT begin a change before the journal has said that it has the record of it, or the last step before
   the journal has said that it has the blocks.
 - To open files, a server MUST NOT write to the disk, or have it open to be written to.
-- Once files are closed, a server MUST NOT read the part for them any more, before a change can touch it.
+- To open files, a server MUST NOT have its system open a filesystem that is on a disk beside the one that was asked for.
+- Once files are closed, a server MUST NOT give anything more that it reads of the part, before a change can touch it.
 - A server MUST write in the order that [what becomes of a change](changes.md) gives, and have the disk keep what it
   wrote, past the disk's own memory, where it says so.
 - If what is held back is more than the server's application allows, the server MUST stop, and the outcome is *not

@@ -51,9 +51,9 @@ limit range 1
 cancel range client 0
 
 # Opens the files of a part, or of a disk that has a filesystem and no parts, whose number is 0. Nothing on the disk changes. Seen
-# says in which folder of the server's they are. They are there until the client cancels, or the server says that it closed them.
+# says in which folder of the server's they are, and whether the files that were saved last are among them. They are there until the client cancels, or the server says that it closed them.
 kind look = client:Look(target bytes 1024, number u64) opening
-opening = server:Seen(folder text 4096) opened / server:NotSeen(why u64, text text 4096, at u64)
+opening = server:Seen(folder text 4096, current bool) opened / server:NotSeen(why u64, text text 4096, at u64)
 opened = server:Closed
 limit look 1
 cancel look client 0

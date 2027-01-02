@@ -416,6 +416,8 @@ pub enum Why {
     OnlyPart,
     /// It has no files that the server can open: nothing, something encrypted, or something that isn't a filesystem.
     NoFiles,
+    /// Its filesystem is on other disks too, which would be written to if it were opened.
+    Spread,
 }
 
 impl fmt::Display for Why {
@@ -479,6 +481,7 @@ impl fmt::Display for Why {
             Self::OtherChange => f.write_str("the name is another change's"),
             Self::OnlyPart => f.write_str("only a part can have a filesystem put on it"),
             Self::NoFiles => f.write_str("it has no files that can be opened"),
+            Self::Spread => f.write_str("its filesystem is on other disks too"),
             Self::Unlisted(why) => {
                 write!(f, "the other computer can't tell which disks it has: {why}")
             }
@@ -786,6 +789,7 @@ impl Why {
             Self::OtherChange => plain(37),
             Self::Unsure => plain(38),
             Self::NoFiles => plain(39),
+            Self::Spread => plain(40),
         }
     }
 
@@ -830,6 +834,7 @@ impl Why {
             37 => Self::OtherChange,
             38 => Self::Unsure,
             39 => Self::NoFiles,
+            40 => Self::Spread,
             _ => return None,
         })
     }

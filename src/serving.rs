@@ -120,8 +120,9 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
                 Later::of(move || {
                     let went = looking.0.as_ref().ok_or(Why::Changed);
                     vec![match went.and_then(|look| changer.look(look)) {
-                        Ok(folder) => disks::Seen {
-                            folder: folder.to_string_lossy().into_owned(),
+                        Ok(opened) => disks::Seen {
+                            folder: opened.folder.to_string_lossy().into_owned(),
+                            current: opened.is_current,
                         }
                         .into(),
                         Err(not) => {

@@ -517,3 +517,42 @@ fn a_view_that_is_over_waits_for_no_one_and_reads_nothing_more() {
     drop(told);
     assert!(!reader.wait().expect("run").success(), "it read on");
 }
+
+/// A disk that answers no read until it is let to.
+struct Silent(std::sync::Mutex<()>);
+
+impl Bytes for Silent {
+    fn length(&self) -> u64 {
+        MIB
+    }
+    fn read_at(&self, _: &mut [u8], _: u64) -> std::io::Result<()> {
+        drop(self.0.lock().expect("unpoisoned"));
+        Ok(())
+    }
+}
+
+#[test]
+fn a_view_of_a_disk_that_does_not_answer_is_over_all_the_same() {
+    let silent = Arc::new(Silent(std::sync::Mutex::new(())));
+    let waits = silent.0.lock().expect("unpoisoned");
+    let folder = tempfile::tempdir().expect("a folder");
+    let disk = Arc::new(crate::server::ReadOnly(silent.clone()));
+    let place = (0, MIB);
+    let view = View::of(disk, place, InUse::all(), MIB, folder.path()).expect("shown");
+    let mut reader = Command::new("dd")
+        .arg(format!("if={}", view.file().display()))
+        .args(["of=/dev/null", "count=1"])
+        .spawn()
+        .expect("run");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let (over, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        view.end();
+        over.send(()).expect("waited for");
+    });
+    let went = ended.recv_timeout(std::time::Duration::from_secs(5));
+    drop(waits);
+    went.expect("it waits for no disk");
+    // By now it can be something else's.
+    assert!(!reader.wait().expect("run").success(), "it was given");
+}

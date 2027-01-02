@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -81,18 +82,6 @@ struct State {
     written: u64,
     size: u64,
     failed: Option<Failed>,
-    /// Nothing is read from the disk any more.
-    ended: bool,
-}
-
-impl State {
-    fn goes_on(&self) -> Result<(), Failed> {
-        if self.ended {
-            let error = io::Error::other("the view of the part is over");
-            return Err(Failed::Disk { error, at: 0 });
-        }
-        Ok(())
-    }
 }
 
 /// Why the tool could not go on.
@@ -116,6 +105,8 @@ pub(crate) struct Shown {
     /// How much at the start is shown as zeros until it is written, whatever is there.
     blank: u64,
     state: Mutex<State>,
+    /// Nothing that is read from the disk is given any more. It is apart from the state, which a read that the disk doesn't answer keeps.
+    ended: AtomicBool,
 }
 
 /// The view, for as long as it is held.
@@ -168,6 +159,7 @@ impl View {
             most,
             blank,
             state: Mutex::new(state),
+            ended: AtomicBool::new(false),
         });
         let folder = among.join(format!("portal-disks-{}", crate::Name::new()));
         std::fs::create_dir(&folder)?;
@@ -194,7 +186,7 @@ impl View {
     /// Lets go of the disk, though a program can still have the file open, which then can't read on. What is left of it goes once no program has,
     /// which is waited for, but not for long.
     pub(crate) fn end(self) {
-        self.shown.state().ended = true;
+        self.shown.ended.store(true, Ordering::SeqCst);
         let (goes, gone) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             drop(self);
@@ -248,7 +240,6 @@ impl Shown {
 
     pub(crate) fn read(&self, at: u64, size: u64) -> Result<Vec<u8>, Failed> {
         let state = self.state();
-        state.goes_on()?;
         let end = (at + size).min(state.size).max(at);
         // A tool can make the file longer or shorter. What is past the part is zeros.
         let mut bytes = vec![0; (end - at) as usize];
@@ -287,12 +278,15 @@ impl Shown {
                 at: self.from + at,
             })
         });
+        // A change can have begun there while it was read.
+        if self.ended.load(Ordering::SeqCst) {
+            return Err(io::Error::other("the view of the part is over"));
+        }
         went.map_err(|failed| self.fail(failed))
     }
 
     pub(crate) fn write(&self, at: u64, bytes: &[u8]) -> Result<(), Failed> {
         let mut state = self.state();
-        state.goes_on()?;
         let end = at + bytes.len() as u64;
         if end > self.length {
             let error = io::Error::other("the tool wrote past the end of the part");
