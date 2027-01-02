@@ -151,7 +151,7 @@ impl Look {
         let read = computer.open(&name).map_err(|error| disk_failed(&error))?;
         let read = Arc::new(ReadOnly(Arc::from(read)));
         let shown = || changer.view_of(read.clone(), place, InUse::all());
-        let mut view = shown()?;
+        let view = shown()?;
         // The system would open the other disks itself, and write to them.
         let mut start = view.first(START)?;
         start.resize(START as usize, 0);
@@ -159,12 +159,18 @@ impl Look {
             return Err(Why::Spread);
         }
         // The system itself leaves the log of an NTFS that is only read, and applies those of the others.
-        let is_current = kind != "ntfs3" || Format::apply_log(&view.file(), &self.stop).is_ok();
-        if !is_current {
+        let applied = match kind {
+            "ntfs3" => Format::apply_log(&view.file(), &self.stop),
+            _ => Ok(()),
+        };
+        let (view, is_current) = match applied {
+            Ok(()) => (view, true),
             // What was applied of it can make no sense without the rest.
-            view.end();
-            view = shown()?;
-        }
+            Err(_) => {
+                view.end();
+                (shown()?, false)
+            }
+        };
         if self.is_stopped() {
             return Err(Why::Stopped);
         }
