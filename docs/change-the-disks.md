@@ -46,7 +46,7 @@ a `Why`, in `NotDone` if the disk has what it had, and otherwise in `CutOff`:
 | `Why` | What it means | What to do |
 | --- | --- | --- |
 | `Protected` | The server's application protects it, and says why. It comes before the other reasons. | Leave it be. |
-| `InUse` | Something has the part in use. Or something has the disk as a whole, though a program that merely has the disk open is no obstacle. A change to the whole disk needs all of it free, also of such programs. | Stop that on the server. |
+| `InUse` | Something has the part in use. A program that merely has it open gets two seconds to let go. Or something has the disk as a whole, though a program that merely has the disk open is no obstacle. A change to the whole disk needs all of it free, also of such programs. | Stop that on the server. |
 | `Asleep` | A system is asleep on another part, or on the one to be resized. | Start that system, or `Discard` its sleep, also where two are. The whole disk can be erased all the same. |
 | `Unsure` | A Windows can be asleep on another part, and the server can't tell. `Discard` is taken all the same. | Install what the server lacks [to look](#set-up-the-server). |
 | `Changed` | The disk isn't there, or is no longer divided as the person saw, or has other filesystems. | List the disks again, and ask the person again. |
@@ -74,8 +74,7 @@ The server's program runs as root. Install these on the server:
 | NTFS, and any change but `Discard` to a disk that has an NTFS part and keeps it | `ntfs-3g`, and `/dev/fuse` |
 | FAT | `dosfstools` |
 
-**See to `/dev/fuse` before you offer to format a part.** Without it, a `Format` that puts a filesystem on a part
-erases the part first, and is then cut off. A filesystem's tool that is missing is found before anything is changed.
+Where a filesystem's tool or `/dev/fuse` is missing, a change that needs it is refused, and no part is erased.
 Without `partx`, a change to the table is `Done` with `restart: true`, as the server's system still has the old parts.
 
 ```rust
