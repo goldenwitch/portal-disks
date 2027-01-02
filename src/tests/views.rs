@@ -485,3 +485,35 @@ fn a_disk_that_is_only_looked_at_can_be_read_and_not_written() {
     looked.write_at(&[1; 512], 0).expect_err("only looked at");
     assert!(disk.bytes().iter().all(|&byte| byte == 0xA5));
 }
+
+#[test]
+fn a_view_that_is_over_waits_for_no_one_and_reads_nothing_more() {
+    let disk = Disk::new(8);
+    let view = disk.view((MIB, 4 * MIB), InUse::all());
+    // It has the file open, and reads on once it is told to.
+    let mut reader = Command::new("sh")
+        .args([
+            "-c",
+            "exec 3<\"$0\"; echo open; read -r _; dd bs=1M skip=2 count=1 of=/dev/null <&3",
+        ])
+        .arg(view.file())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("run");
+    let mut said = [0; 5];
+    let out = reader.stdout.as_mut().expect("piped");
+    std::io::Read::read_exact(out, &mut said).expect("open");
+    let (over, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        view.end();
+        over.send(()).expect("waited for");
+    });
+    ended
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("it waits for no one");
+    let told = reader.stdin.take().expect("piped");
+    std::io::Write::write_all(&mut &told, b"\n").expect("told");
+    drop(told);
+    assert!(!reader.wait().expect("run").success(), "it read on");
+}

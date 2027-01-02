@@ -60,6 +60,18 @@ come back. I'm afraid for what was on the disk.
 - If a disk image was being written, I was told what it had already written over.
 - When the disk itself was failing, I was told that it was the disk.
 
+## Copy files off a computer that no longer starts
+
+The computer's system doesn't start any more, and there are photos on its disk. I'm at another computer. The disk may be
+failing, or the computer lost its power, so I want nothing written to it before I have them.
+
+*It worked when*
+
+- I could look through the folders of each part, and read the files there.
+- The files that were saved last were there too.
+- The disk was afterwards as it had been.
+- Where a part was encrypted or damaged, I was told so, and not that it was empty.
+
 ## Put it in my own application
 
 My application connects two computers for its own reasons, and its users need to change the disks of one from the other.

@@ -6,7 +6,7 @@
 
 Each machine has other disks, and boots Ubuntu's kernel. One that is cut off is started again on the same disks, and what was cut off is
 finished or reversed. As many run side by side as there are processors, without KVM where there is none. Needs, on Ubuntu 24.04:
-qemu-system-x86, busybox-static, cpio, linux-image-generic, and the tools that the tests need. Reading the kernel needs root.
+qemu-system-x86, busybox-static, cpio, zstd, exfatprogs, linux-image-generic with its modules, and the tools that the tests need. Reading the kernel needs root.
 """
 import argparse
 import concurrent.futures
@@ -25,7 +25,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 SECONDS = 400
 TOOLS = ('partx blockdev mke2fs resize2fs e2fsck dumpe2fs mkntfs ntfsresize ntfsinfo ntfscat ntfsrecover ntfs-3g.probe '
-         'ntfscp mkfs.fat sgdisk mkswap').split()
+         'ntfscp mkfs.fat mkfs.exfat sgdisk mkswap losetup').split()
+# The kernel has these beside it. One that loads is one that it finds the others for.
+MODULES = 'nls_iso8859-1 ntfs3 exfat'.split()
 DONE = 'over Done { windows_checks: false, restart: false }'
 
 
@@ -39,6 +41,8 @@ class Kind:
 MACHINES = {
     'twins': Kind('listing'),
     'a disk that is pulled out': Kind('pulled'),
+    'files after a power cut, sectors of 512 bytes': Kind('files'),
+    'files after a power cut, sectors of 4,096 bytes': Kind('files', 4096),
     'sectors of 512 bytes': Kind('changes'),
     'sectors of 4,096 bytes': Kind('changes', 4096),
     # Each stops once the journal has so many records, and so much later. The second record of a resize is that it is ready for its
@@ -59,6 +63,7 @@ dmesg -n 1
 for disk in /sys/block/*; do
   [ "$(cat $disk/serial 2>/dev/null)" = JOURNAL ] && mount -t ext4 /dev/${disk##*/} /journal
 done
+for module in /modules/*.ko; do insmod $module; done
 echo READY
 while read -r line; do (eval "$line"); echo "DONE $?"; done
 poweroff -f
@@ -70,7 +75,7 @@ def image(folder):
     subprocess.run(['cargo', 'build', '--example', 'bench'], cwd=REPO, check=True)
     kernel = sorted(glob.glob('/boot/vmlinuz-*-generic'), key=os.path.getmtime)[-1]
     root = f'{folder}/root'
-    for name in ['bin', 'tools', 'proc', 'sys', 'dev', 'tmp', 'journal', 'mnt', 'etc']:
+    for name in ['bin', 'tools', 'proc', 'sys', 'dev', 'tmp', 'journal', 'mnt', 'etc', 'modules']:
         os.makedirs(f'{root}/{name}')
     shutil.copy('/bin/busybox', f'{root}/bin/busybox')
     path = f'{os.environ["PATH"]}:/usr/sbin:/sbin'
@@ -86,6 +91,12 @@ def image(folder):
         for library in re.findall(r'(/\S+\.so\S*)', subprocess.run(['ldd', program], capture_output=True, text=True).stdout):
             os.makedirs(root + os.path.dirname(library), exist_ok=True)
             shutil.copy(library, root + library)
+    release = os.path.basename(kernel).removeprefix('vmlinuz-')
+    for module in MODULES:
+        found = glob.glob(f'/lib/modules/{release}/kernel/fs/**/{module}.ko.zst', recursive=True)
+        if not found:
+            sys.exit(f'not installed: {module}, a module of {release}')
+        subprocess.run(['zstd', '-q', '-d', found[0], '-o', f'{root}/modules/{module}.ko'], check=True)
     with open(f'{root}/init', 'w') as init:
         init.write(INIT)
     os.chmod(f'{root}/init', 0o755)
@@ -223,6 +234,28 @@ class Machine:
         self.bench('format A1 disk none', DONE)
         self.bench('list', 'free 1+198')
         self.ask(f'sgdisk -v /dev/{name}; ls /dev/{name}*', 'No problems found')
+
+    def files(self):
+        """Opens the files of parts whose computer lost its power, and leaves the disk as it was."""
+        disk = (self.blank('a', 300), 'ONE', 'A1')
+        self.start(disk)
+        kinds = {1: 'ext4', 2: 'ntfs3 -o iocharset=utf8', 3: 'vfat -o utf8=1', 4: 'exfat -o iocharset=utf8'}
+        for made in ('1 60 ext4', '61 60 ntfs', '121 60 fat', '181 60 none'):
+            self.bench(f'make A1 {made}', DONE)
+        self.ask('mkfs.exfat -q /dev/sda4 > /dev/null')
+        for number, kind in kinds.items():
+            self.ask(f'mkdir /mnt/{number}; mount -t {kind} /dev/sda{number} /mnt/{number}')
+            self.ask(f'cd /mnt/{number}; echo early > early; sync; for i in $(seq 40); do echo "late $i" > "späť $i"; done; sync')
+        self.cut()
+
+        self.start(disk)
+        sum_ = self.ask('sync; md5sum < /dev/sda').splitlines()[0]
+        for number, kind in kinds.items():
+            self.ask(f"bench /journal/j look A1 {number} 'set -- späť*; echo $# of them; cat early \"späť 40\"; ! touch new 2>/dev/null'", '40 of them', 'early', 'late 40')
+        self.ask(f"bench /journal/j look A1 1 'bench /journal/j list; bench /journal/j delete A1 1'", 'bench has it open', 'NotDone(InUse(')
+        self.ask('echo 3 > /proc/sys/vm/drop_caches; md5sum < /dev/sda', sum_)
+        # Nothing of it is left: the disk can be changed.
+        self.bench('format A1 disk none', DONE)
 
     def cut_off(self, what, record, later, way):
         """Stops dead in the middle of a change, starts again, and goes on with it."""

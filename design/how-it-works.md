@@ -45,6 +45,23 @@ It leaves out what changes while a disk is merely used, such as how much is used
 same etag is still the one that the person saw, divided in the same way and with the same filesystems. It can miss a
 change to files.
 
+## Opening files
+
+The client asks for the files of one part, or of a disk that has a filesystem and no parts. The server has its system
+open the filesystem in a folder, to be read, and says which folder that is. The application reads the files there, or
+has another library copy them. They are open until the client closes them, the session ends or the computer is to
+restart.
+
+**Nothing is written to the disk.** A filesystem that wasn't closed properly has a log of its last changes. A system
+that opens it applies the log first, which writes to the disk, also where the filesystem is opened only to be read.
+Without the log, the files that were saved last would be missing. So the system is given a view of the part, in which
+the log is applied: what the system writes there is [held back](vocabulary.md), and goes nowhere. The server has the
+disk itself open only to be read.
+
+What is in use, or is being changed, isn't opened. While a part's files are open, no change touches that part. A
+program can still read one of the files as they are closed. The server doesn't wait for it: nothing more is read from
+the disk, and the program's next read fails.
+
 ## Changes
 
 The client asks for one **change** at a time to a disk. It is one of these:
@@ -223,6 +240,8 @@ replaced](changes.md#erasing).
 - A server MUST NOT write to a disk outside what the change touches: its part, its free space, or the table.
 - A server MUST NOT begin a change before the journal has said that it has the record of it, or the last step before
   the journal has said that it has the blocks.
+- To open files, a server MUST NOT write to the disk, or have it open to be written to.
+- Once files are closed, a server MUST NOT read the part for them any more, before a change can touch it.
 - A server MUST write in the order that [what becomes of a change](changes.md) gives, and have the disk keep what it
   wrote, past the disk's own memory, where it says so.
 - If what is held back is more than the server's application allows, the server MUST stop, and the outcome is *not

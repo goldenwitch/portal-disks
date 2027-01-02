@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use crate::engine::{Device, Piece};
 
@@ -80,6 +81,18 @@ struct State {
     written: u64,
     size: u64,
     failed: Option<Failed>,
+    /// Nothing is read from the disk any more.
+    ended: bool,
+}
+
+impl State {
+    fn goes_on(&self) -> Result<(), Failed> {
+        if self.ended {
+            let error = io::Error::other("the view of the part is over");
+            return Err(Failed::Disk { error, at: 0 });
+        }
+        Ok(())
+    }
 }
 
 /// Why the tool could not go on.
@@ -178,6 +191,18 @@ impl View {
         self.shown.state().written
     }
 
+    /// Lets go of the disk, though a program can still have the file open, which then can't read on. What is left of it goes once no program has,
+    /// which is waited for, but not for long.
+    pub(crate) fn end(self) {
+        self.shown.state().ended = true;
+        let (goes, gone) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(self);
+            let _ = goes.send(());
+        });
+        let _ = gone.recv_timeout(Duration::from_secs(1));
+    }
+
     /// Why the tool could not go on, if it was the view.
     pub(crate) fn failed(&self) -> Option<Failed> {
         self.shown.state().failed.take()
@@ -223,6 +248,7 @@ impl Shown {
 
     pub(crate) fn read(&self, at: u64, size: u64) -> Result<Vec<u8>, Failed> {
         let state = self.state();
+        state.goes_on()?;
         let end = (at + size).min(state.size).max(at);
         // A tool can make the file longer or shorter. What is past the part is zeros.
         let mut bytes = vec![0; (end - at) as usize];
@@ -266,6 +292,7 @@ impl Shown {
 
     pub(crate) fn write(&self, at: u64, bytes: &[u8]) -> Result<(), Failed> {
         let mut state = self.state();
+        state.goes_on()?;
         let end = at + bytes.len() as u64;
         if end > self.length {
             let error = io::Error::other("the tool wrote past the end of the part");

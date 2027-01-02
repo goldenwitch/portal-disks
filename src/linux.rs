@@ -393,7 +393,6 @@ impl Computer for Linux {
         };
         let claimed = File::options()
             .read(true)
-            .write(true)
             .custom_flags(EXCLUSIVE)
             .open(device)?;
         Ok(Box::new(claimed))
@@ -417,6 +416,16 @@ impl Computer for Linux {
             rustix::fs::minor(device)
         );
         uses.any(is_mounted) || self.is_under(&format!("sys/dev/block/{numbers}"), name)
+    }
+
+    fn mount(
+        &self,
+        file: &Path,
+        kind: &str,
+        with: &str,
+        at: &Path,
+    ) -> Result<Box<dyn Send>, crate::Why> {
+        crate::look::linux::mount(file, kind, with, at)
     }
 
     fn take_up(&self, name: &str) -> bool {

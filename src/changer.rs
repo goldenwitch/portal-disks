@@ -17,6 +17,7 @@ use crate::engine::{
     self, Device, Erasing, Far, Piece, Record, STRETCH, State, Step, Stopped, Way, tell,
 };
 use crate::journal::{Journal, Name};
+use crate::look::Look;
 use crate::server::{Computer, listed, words};
 use crate::serving::channel;
 use crate::tools::Refused;
@@ -154,6 +155,8 @@ pub(crate) struct Changer {
     closing: AtomicBool,
     /// The ranges that are worked out now, each of which has its part for itself.
     ranges: Mutex<Vec<Arc<Work>>>,
+    /// The files that are open, or about to be.
+    looks: Mutex<Vec<Arc<Look>>>,
 }
 
 /// How a change that went no further is left.
@@ -208,7 +211,7 @@ impl From<Failed> for Why {
     }
 }
 
-fn disk_failed(error: &io::Error) -> Why {
+pub(crate) fn disk_failed(error: &io::Error) -> Why {
     Why::Disk {
         at: 0,
         said: words(error),
@@ -352,6 +355,7 @@ impl Changer {
             settling: Mutex::default(),
             closing: AtomicBool::new(false),
             ranges: Mutex::default(),
+            looks: Mutex::default(),
         }
     }
 
@@ -389,6 +393,63 @@ impl Changer {
     pub(crate) fn close(&self) {
         self.closing.store(true, Ordering::Relaxed);
         self.under_way().iter().for_each(|(_, work)| work.stop());
+    }
+
+    fn looks(&self) -> MutexGuard<'_, Vec<Arc<Look>>> {
+        self.looks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Opens the files of a part for a client, and gives the folder that they are in.
+    pub(crate) fn look(&self, look: &Arc<Look>) -> Result<PathBuf, Why> {
+        self.looks().push(look.clone());
+        let went = if self.closing.load(Ordering::Relaxed) {
+            Err(Why::Stopped)
+        } else {
+            look.open(self)
+        };
+        went.inspect_err(|_| self.looked(look))
+    }
+
+    /// Closes what `look` opened, which can take a moment.
+    pub(crate) fn looked(&self, look: &Arc<Look>) {
+        look.close();
+        // A change can begin there only once it is closed.
+        self.looks().retain(|other| !Arc::ptr_eq(other, look));
+    }
+
+    /// Closes all files that are open, which can take a moment.
+    pub(crate) fn stop_looking(&self) {
+        let looks = self.looks().clone();
+        looks.iter().for_each(|look| self.looked(look));
+    }
+
+    /// Whether the files of anything that a change touches are open.
+    fn is_looked_at(&self, disk: &Disk, change: &Change) -> bool {
+        let place = match change {
+            _ if is_of_all(change) => Some((0, u64::MAX)),
+            Change::Make { start, length, .. } => Some((*start, start.saturating_add(*length))),
+            _ => number_of(change)
+                .and_then(|number| disk.part(number))
+                .map(|part| (part.start, part.start.saturating_add(part.length))),
+        };
+        let looks = self.looks();
+        let mut looks = looks.iter().filter(|look| disk.is(&look.target));
+        place.is_some_and(|(from, to)| looks.any(|look| look.touches(from, to)))
+    }
+
+    /// Whether a change to a disk is under way.
+    pub(crate) fn is_changing(&self, disk: &Disk) -> bool {
+        let under_way = self.under_way();
+        under_way.iter().any(|(_, work)| disk.is(&work.target))
+    }
+
+    pub(crate) fn computer(&self) -> &dyn Computer {
+        &*self.computer
+    }
+
+    /// Where views are shown, and files.
+    pub(crate) fn among(&self) -> &std::path::Path {
+        &self.among
     }
 
     pub(crate) fn open(&self) {
@@ -739,6 +800,9 @@ impl Changer {
     ) -> Result<Box<dyn Send>, Why> {
         let Found { listed, .. } = found;
         listed.allows(change)?;
+        if self.is_looked_at(listed, change) {
+            return Err(Why::InUse(Use::Held));
+        }
         if let Some(part) = number_of(change).and_then(|number| listed.part(number)) {
             let place = (part.start, part.length);
             let is_apart = table::is_apart(&*found.disk, listed.sector, place);
@@ -796,7 +860,16 @@ impl Changer {
     }
 
     fn view(&self, found: &Found, place: (u64, u64), in_use: InUse) -> Result<View, Why> {
-        let view = View::of(found.disk.clone(), place, in_use, self.most, &self.among);
+        self.view_of(found.disk.clone(), place, in_use)
+    }
+
+    pub(crate) fn view_of(
+        &self,
+        disk: Arc<dyn Device>,
+        place: (u64, u64),
+        in_use: InUse,
+    ) -> Result<View, Why> {
+        let view = View::of(disk, place, in_use, self.most, &self.among);
         view.map_err(|error| {
             Why::Tool(format!(
                 "a view of the part can't be shown: {}",

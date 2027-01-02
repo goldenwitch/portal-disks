@@ -472,7 +472,7 @@ fn neither_side_opens_more_than_eight_conversations_at_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_there_is_no_room_for_waits_and_a_change_can_still_be_stopped() {
     let pair = Pair::new(40);
-    for (disk, serial) in [("sdb", "S2"), ("sdc", "S3"), ("sdd", "S4")] {
+    for (disk, serial) in [("sdb", "S2"), ("sdc", "S3")] {
         pair.computer.disk(disk, 40, "ata1/x");
         pair.computer
             .put(&format!("sys/block/{disk}/serial"), serial);
@@ -487,7 +487,7 @@ async fn what_there_is_no_room_for_waits_and_a_change_can_still_be_stopped() {
         .await
         .expect("listed");
     let targets: Vec<_> = disks.iter().map(Disk::target).collect();
-    assert_eq!(targets.len(), 4);
+    assert_eq!(targets.len(), 3);
     let image = Change::Image {
         number: None,
         length: None,
@@ -495,9 +495,9 @@ async fn what_there_is_no_room_for_waits_and_a_change_can_still_be_stopped() {
     };
     let soon = std::time::Duration::from_millis(300);
 
-    // Three changes, one of which has its disk image, and all else that a client can have open.
+    // Two changes, one of which has its disk image, and all else that a client can have open.
     let mut under_way = Vec::new();
-    for target in &targets[..3] {
+    for target in &targets[..2] {
         let mut changing = client
             .make(Name::new(), target, &image)
             .await
@@ -511,19 +511,19 @@ async fn what_there_is_no_room_for_waits_and_a_change_can_still_be_stopped() {
         .await
         .expect("taken");
     let _listing = client.list().await.expect("asked");
-    assert_eq!(client.changes().await.expect("asked").len(), 3);
-    let range = client.range(&targets[3], 1).await;
+    assert_eq!(client.changes().await.expect("asked").len(), 2);
+    let range = client.range(&targets[2], 1).await;
     assert_eq!(range, Err(NotAnswered::Refused(Why::NoPart)));
 
-    // A fourth change and a second disk image wait.
+    // A third change and a second disk image wait.
     let name = Name::new();
-    let mut fourth = Box::pin(client.make(name, &targets[3], &image));
+    let mut third = Box::pin(client.make(name, &targets[2], &image));
     let (first, others) = under_way.split_at_mut(1);
     let first = &mut first[0];
     let mut second = Box::pin(others[0].feed());
-    assert!(tokio::time::timeout(soon, &mut fourth).await.is_err());
+    assert!(tokio::time::timeout(soon, &mut third).await.is_err());
     assert!(tokio::time::timeout(soon, &mut second).await.is_err());
-    assert_eq!(pair.server.under_way().len(), 3);
+    assert_eq!(pair.server.under_way().len(), 2);
 
     // The one that has its disk image is stopped, and they go on, though no one looks at what became of it.
     client.stop(first.name()).await.expect("asked");
@@ -532,10 +532,10 @@ async fn what_there_is_no_room_for_waits_and_a_change_can_still_be_stopped() {
         .give(&vec![2; 17 * MIB as usize])
         .await
         .expect("taken");
-    let mut fourth = fourth.await.expect("asked");
-    assert_eq!(fourth.next().await, Ok(Said::Wants));
+    let mut third = third.await.expect("asked");
+    assert_eq!(third.next().await, Ok(Said::Wants));
     client.stop(name).await.expect("asked");
-    assert_eq!(fourth.outcome().await, Ok(Outcome::NotDone(Why::Stopped)));
+    assert_eq!(third.outcome().await, Ok(Outcome::NotDone(Why::Stopped)));
     assert!(feeding.give(&[1]).await.is_err());
     assert!(matches!(first.outcome().await, Ok(Outcome::CutOff(_))));
     // It says so again.

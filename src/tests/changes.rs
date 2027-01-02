@@ -1874,6 +1874,9 @@ impl crate::server::Computer for Claims {
     fn take_up(&self, name: &str) -> bool {
         self.linux.take_up(name)
     }
+    fn mount(&self, _: &Path, _: &str, _: &str, _: &Path) -> Result<Box<dyn Send>, Why> {
+        unreachable!("no files are opened")
+    }
 }
 
 #[tokio::test]

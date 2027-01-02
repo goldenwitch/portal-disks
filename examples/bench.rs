@@ -13,6 +13,7 @@
 //!   image <serial> <part|disk> <file>
 //!   discard <serial> <part>
 //!   mend <serial> <part>
+//!   look <serial> <part|disk> <shell command, which is run in the folder that the files are in>
 //!   left
 //!   finish <file or -> | reverse
 
@@ -156,6 +157,23 @@ mod on_linux {
                     mark: file.as_bytes().to_vec(),
                 };
                 change(&client, serial, image, Some(file)).await
+            }
+            ["look", serial, part, command] => {
+                let disks = client.list().await?.whole().await?;
+                let disk = disks.iter().find(|disk| disk.serial == *serial);
+                let target = disk.ok_or("there is no such disk")?.target();
+                let files = client.files(&target, which(part)?).await?;
+                let mut shell = std::process::Command::new("sh");
+                let ran = shell
+                    .args(["-c", command])
+                    .current_dir(files.folder())
+                    .status()?;
+                drop(files);
+                // It returns once the files are closed.
+                server.close().await;
+                ran.success()
+                    .then_some(())
+                    .ok_or("the command failed".into())
             }
             ["left"] => {
                 for known in client.changes().await? {

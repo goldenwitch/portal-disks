@@ -14,10 +14,11 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::change::{Change, CutOff, Outcome, Target, Why};
 use crate::changer::{ByName, Changer, Fed, Work};
-use crate::disks::{self, change, changes, erase, image, keep, range, recall, settle, which};
+use crate::disks::{self, change, changes, erase, image, keep, look, range, recall, settle, which};
 use crate::engine::Way;
 use crate::journal::{Journal, Name};
 use crate::later::{Later, cut};
+use crate::look::Look;
 
 /// How often the client is told how far a change is.
 const OFTEN: Duration = Duration::from_millis(250);
@@ -32,6 +33,7 @@ pub(crate) struct Kinds {
     pub(crate) erase: erase::Server<()>,
     pub(crate) image: image::Server<Taking>,
     pub(crate) keep: keep::Server<Arc<[u8]>>,
+    pub(crate) look: look::Server<Looking>,
     pub(crate) range: range::Server<Ranging>,
     pub(crate) recall: recall::Server<()>,
     pub(crate) settle: settle::Server<()>,
@@ -46,6 +48,7 @@ fn why(why: &Why) -> (u64, String, u64) {
 pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
     let (changing, telling, taking) = (changer.clone(), changer.clone(), changer.clone());
     let (ranger, settling) = (changer.clone(), changer.clone());
+    let (looker, looked) = (changer.clone(), changer.clone());
     Kinds {
         change: change::Server::new(change::ServerSources {
             context: |_| (),
@@ -107,6 +110,48 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
                 stock::list(pieces.collect::<Vec<_>>(), keep::Keeping::Whole)
             },
         }),
+        look: look::Server::new(look::ServerSources {
+            context: |asked: &disks::Look| {
+                let target = Target::from_bytes(&asked.target);
+                Looking(target.map(|target| Arc::new(Look::new(target, asked.number))))
+            },
+            opening: move |looking: Arc<Looking>, _| {
+                let changer = looker.clone();
+                Later::of(move || {
+                    let went = looking.0.as_ref().ok_or(Why::Changed);
+                    vec![match went.and_then(|look| changer.look(look)) {
+                        Ok(folder) => disks::Seen {
+                            folder: folder.to_string_lossy().into_owned(),
+                        }
+                        .into(),
+                        Err(not) => {
+                            let (why, text, at) = why(&not);
+                            disks::NotSeen { why, text, at }.into()
+                        }
+                    }]
+                })
+            },
+            opened: |looking: Arc<Looking>, _| {
+                stock::once(async move {
+                    if let Some(look) = &looking.0 {
+                        look.closed.notified().await;
+                    }
+                    look::Opened::Closed
+                })
+            },
+        })
+        // No one looks at them any more.
+        .on_end(move |looking, _| {
+            let changer = looked.clone();
+            async move {
+                let closes = move || {
+                    if let Some(look) = &looking.0 {
+                        changer.looked(look);
+                    }
+                };
+                let _ = tokio::task::spawn_blocking(closes).await;
+            }
+        }),
         range: range::Server::new(range::ServerSources {
             context: |asked: &disks::Range| {
                 let resize = Change::Resize {
@@ -164,6 +209,9 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
         which: which::Server::new(),
     }
 }
+
+/// Files that a client asked for; none if they are of no disk.
+pub struct Looking(pub(crate) Option<Arc<Look>>);
 
 /// A range that is worked out, as for a resize; none if it is of no disk.
 pub struct Ranging(pub(crate) Option<Arc<Work>>);

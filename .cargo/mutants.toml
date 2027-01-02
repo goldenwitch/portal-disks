@@ -8,6 +8,8 @@ exclude_re = [
     "tells?_the_system",
     "forget -> io::Result",
     "in <impl Computer for Linux>::claim",
+    "look.rs.* linux::",
+    "<impl Computer for Linux>::mount",
     "<impl Device for Opened>::keep",
     # It is about a record of 1 GiB.
     "in kinds",

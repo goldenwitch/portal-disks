@@ -58,7 +58,7 @@ jobs:
       # The tests make disks with the tools that people do.
       - name: Install the disk tools
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes dosfstools e2fsprogs fdisk fuse3 gdisk ntfs-3g util-linux
+        run: sudo apt-get update && sudo apt-get install --yes btrfs-progs dosfstools e2fsprogs fdisk fuse3 gdisk ntfs-3g util-linux xfsprogs
 
       - name: Test
         run: cargo test --workspace --all-targets
@@ -101,12 +101,14 @@ jobs:
           apt="sudo -E apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20"
           $apt update
           $apt install -y --no-install-recommends qemu-system-x86 busybox-static cpio \
-              dosfstools e2fsprogs gdisk ntfs-3g util-linux
+              dosfstools e2fsprogs exfatprogs gdisk ntfs-3g util-linux zstd
           kernel=$(apt-cache depends linux-image-generic | sed -n 's/.*Depends: linux-image-\([0-9].*\)/\1/p')
           mkdir kernel && cd kernel
-          apt-get download "linux-image-$kernel"
-          dpkg -x *.deb .
+          apt-get download "linux-image-$kernel" "linux-modules-$kernel" "linux-modules-extra-$kernel"
+          for package in *.deb; do dpkg -x "$package" .; done
           sudo install -m 644 "boot/vmlinuz-$kernel" /boot/
+          # Where the distribution keeps them, if the runner has another kernel.
+          sudo mkdir -p /lib/modules && sudo cp -r "lib/modules/$kernel" /lib/modules/
           # Running machines at the computer's own speed is root's.
           sudo chmod 666 /dev/kvm
 
