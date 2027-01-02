@@ -790,7 +790,9 @@ async fn what_is_in_the_way_is_said_and_nothing_is_changed() {
         Why::InUse(Use::Mounted("/mnt".to_owned())),
     )
     .await;
-    not(whole(), Why::InUse(Use::Mounted("/mnt".to_owned()))).await;
+    // Nor would it be done if that were not in use.
+    let protected = || Why::Protected("the rescue runs from it".to_owned());
+    not(whole(), protected()).await;
     not(Change::Delete { number: 9 }, Why::NoPart).await;
     not(
         Change::Resize {
@@ -802,7 +804,6 @@ async fn what_is_in_the_way_is_said_and_nothing_is_changed() {
     .await;
     not(Change::Discard { number: 3 }, Why::NotAsleep).await;
     not(make(30, 5, None), Why::NoRoom).await;
-    let protected = || Why::Protected("the rescue runs from it".to_owned());
     not(Change::Delete { number: 2 }, protected()).await;
     numbers("proc/self/mountinfo", "");
     not(whole(), protected()).await;

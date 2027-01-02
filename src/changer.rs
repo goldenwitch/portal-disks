@@ -655,7 +655,8 @@ impl Changer {
             return Err(Why::Twins);
         }
         let name = known.name.clone();
-        let listed = listed(&*self.computer, known, &self.among, &work.stop);
+        let mut listed = listed(&*self.computer, known, &self.among, &work.stop);
+        listed.protect(&self.protects);
         // Whether a system is asleep there can be missing from it then.
         if work.is_stopped() {
             return Err(Why::Stopped);
@@ -738,7 +739,6 @@ impl Changer {
     ) -> Result<Box<dyn Send>, Why> {
         let Found { listed, .. } = found;
         listed.allows(change)?;
-        self.is_protected(listed, change)?;
         if let Some(part) = number_of(change).and_then(|number| listed.part(number)) {
             let place = (part.start, part.length);
             let is_apart = table::is_apart(&*found.disk, listed.sector, place);
@@ -781,17 +781,6 @@ impl Changer {
             return Err(Why::Unsure);
         }
         Ok(claimed)
-    }
-
-    fn is_protected(&self, listed: &Disk, change: &Change) -> Result<(), Why> {
-        let of =
-            |part| (self.protects)(listed, part).map_or(Ok(()), |why| Err(Why::Protected(why)));
-        of(None)?;
-        match number_of(change) {
-            Some(number) => listed.part(number).map_or(Ok(()), |part| of(Some(part))),
-            None if matches!(change, Change::Make { .. }) => Ok(()),
-            None => listed.parts().try_for_each(|part| of(Some(part))),
-        }
     }
 
     /// Has the disk, or the part that starts at `start`, for this change alone.
@@ -1307,7 +1296,7 @@ impl Changer {
     fn resume(&self, name: Name, work: &Work, state: State, way: Way) -> Result<Outcome, Why> {
         self.wait_for_ranges(work)?;
         let found = self.find(&work.target, work)?;
-        self.is_protected(&found.listed, &work.change)?;
+        found.listed.leaves_be(&work.change)?;
         let whole = is_of_all(&work.change);
         // The table can have the part or not by now, or by another number, so it is known by where it is.
         let part = number_of(&work.change).and_then(|number| found.listed.part(number));

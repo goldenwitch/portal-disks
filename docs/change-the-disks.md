@@ -45,7 +45,8 @@ a `Why`, in `NotDone` if the disk has what it had, and otherwise in `CutOff`:
 
 | `Why` | What it means | What to do |
 | --- | --- | --- |
-| `InUse` | Something still has the part in use after two seconds. Or something has the disk as a whole, though a program that merely has the disk open is no obstacle. A change to the whole disk needs all of it free, also of such programs. | Stop that on the server. |
+| `Protected` | The server's application protects it, and says why. It comes before the other reasons. | Leave it be. |
+| `InUse` | Something has the part in use. A program that merely has it open gets two seconds to let go. Or something has the disk as a whole, though a program that merely has the disk open is no obstacle. A change to the whole disk needs all of it free, also of such programs. | Stop that on the server. |
 | `Asleep` | A system is asleep on another part, or on the one to be resized. | Start that system, or `Discard` its sleep, also where two are. The whole disk can be erased all the same. |
 | `Unsure` | A Windows can be asleep on another part, and the server can't tell. `Discard` is taken all the same. | Install what the server lacks [to look](#set-up-the-server). |
 | `Changed` | The disk isn't there, or is no longer divided as the person saw, or has other filesystems. | List the disks again, and ask the person again. |
@@ -73,7 +74,7 @@ The server's program runs as root. Install these on the server:
 | NTFS, and any change but `Discard` to a disk that has an NTFS part and keeps it | `ntfs-3g`, and `/dev/fuse` |
 | FAT | `dosfstools` |
 
-Where a filesystem's tool or `/dev/fuse` is missing, a change that needs it is refused before anything is changed.
+Where a filesystem's tool or `/dev/fuse` is missing, a change that needs it is refused, and no part is erased.
 Without `partx`, a change to the table is `Done` with `restart: true`, as the server's system still has the old parts.
 
 ```rust
@@ -383,6 +384,35 @@ Before the server's application restarts the computer:
 2. Call `server.close()`, which begins nothing new, and returns once none is under way. That can take as long as
    reading a disk image back.
 3. Restart the computer. If it doesn't restart after all, `server.open()` takes changes again.
+
+## Test your application
+
+On Linux, a server can have disks that are files, in a folder that stands for the root of a computer:
+
+```rust,ignore-windows
+use std::fs::{self, File};
+use std::io;
+use std::path::Path;
+
+use portal_disks::Server;
+
+/// A computer with one empty disk, of 64 MiB.
+fn made_up(root: &Path) -> io::Result<Server> {
+    for folder in ["proc/self", "sys/block/sda/device", "dev"] {
+        fs::create_dir_all(root.join(folder))?;
+    }
+    let about = root.join("sys/block/sda");
+    // In sectors of 512 bytes, whatever the disk's own are.
+    fs::write(about.join("size"), "131072")?;
+    fs::write(about.join("device/model"), "Made up")?;
+    fs::write(about.join("device/serial"), "S1")?;
+    File::create(root.join("dev/sda"))?.set_len(64 << 20)?;
+    Ok(Server::at(root))
+}
+```
+
+The rest is as on a real computer: the disk is listed, and changes to it are made in the file, by the same tools. **What is at
+`dev/sda` is written to,** so it mustn't be a real disk, or a link to one.
 
 ## Try it
 

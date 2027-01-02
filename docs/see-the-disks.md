@@ -30,9 +30,8 @@ Portal Disks:
    `Client::new(running.disks.clone())`. On the server, `running.disks.clone()` is the `ServerKinds` that a journal at
    the client needs. Have your functions return these, as the type of `running` itself is long to write. To drop
    `running` ends nothing.
-5. Leave room for Portal Disks in the
-   [`stream_limit`](https://github.com/goldenwitch/portal/blob/main/spec/settings.md) of your application's community:
-   up to 8 streams on each side.
+5. Mint your application's community with the settings that `contracts_portal::session` gives for your whole contract.
+   They have the streams, up to 8 on each side for Portal Disks, and the room in the session's window that it needs.
 
 The server's program runs as root. For the whole of a listing it also needs `blockdev`, of `util-linux`, without which
 the listing can show what the system read of a disk earlier, and `/dev/fuse` and `ntfs-3g.probe`, of `ntfs-3g`, to see
