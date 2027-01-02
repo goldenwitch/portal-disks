@@ -17,6 +17,7 @@ use crate::engine::{
     self, Device, Erasing, Far, Piece, Record, STRETCH, State, Step, Stopped, Way, tell,
 };
 use crate::journal::{Journal, Name};
+use crate::look::{Look, Opened};
 use crate::server::{Computer, listed, words};
 use crate::serving::channel;
 use crate::tools::Refused;
@@ -154,6 +155,8 @@ pub(crate) struct Changer {
     closing: AtomicBool,
     /// The ranges that are worked out now, each of which has its part for itself.
     ranges: Mutex<Vec<Arc<Work>>>,
+    /// The files that are open, or about to be.
+    looks: Mutex<Vec<Arc<Look>>>,
 }
 
 /// How a change that went no further is left.
@@ -208,7 +211,7 @@ impl From<Failed> for Why {
     }
 }
 
-fn disk_failed(error: &io::Error) -> Why {
+pub(crate) fn disk_failed(error: &io::Error) -> Why {
     Why::Disk {
         at: 0,
         said: words(error),
@@ -352,6 +355,7 @@ impl Changer {
             settling: Mutex::default(),
             closing: AtomicBool::new(false),
             ranges: Mutex::default(),
+            looks: Mutex::default(),
         }
     }
 
@@ -389,6 +393,61 @@ impl Changer {
     pub(crate) fn close(&self) {
         self.closing.store(true, Ordering::Relaxed);
         self.under_way().iter().for_each(|(_, work)| work.stop());
+    }
+
+    /// The files that are open, or about to be.
+    pub(crate) fn looks(&self) -> MutexGuard<'_, Vec<Arc<Look>>> {
+        self.looks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Opens the files of a part for a client.
+    pub(crate) fn look(&self, look: &Arc<Look>) -> Result<Opened, Why> {
+        self.looks().push(look.clone());
+        let went = self.wait_for_looks(look).and_then(|()| look.open(self));
+        went.inspect_err(|_| self.looked(look))
+    }
+
+    /// Waits until each look on the same disk that no one wants any more has let go of its part, which takes a moment.
+    fn wait_for_looks(&self, look: &Look) -> Result<(), Why> {
+        let is_left = |other: &Arc<Look>| other.is_stopped() && other.target.is_same(&look.target);
+        loop {
+            if look.is_stopped() || self.closing.load(Ordering::Relaxed) {
+                return Err(Why::Stopped);
+            }
+            if !self.looks().iter().any(is_left) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Closes what `look` opened, which can take a moment.
+    pub(crate) fn looked(&self, look: &Arc<Look>) {
+        look.close();
+        // Nothing of it is left only now, so a change or another look there can begin.
+        self.looks().retain(|other| !Arc::ptr_eq(other, look));
+    }
+
+    /// Whether files are open that are between these places on a disk.
+    fn is_looked_at(&self, disk: &Disk, from: u64, to: u64) -> bool {
+        let looks = self.looks();
+        let mut looks = looks.iter().filter(|look| disk.is(&look.target));
+        looks.any(|look| look.touches(from, to))
+    }
+
+    /// Whether a change to a disk is under way.
+    pub(crate) fn is_changing(&self, disk: &Disk) -> bool {
+        let under_way = self.under_way();
+        under_way.iter().any(|(_, work)| disk.is(&work.target))
+    }
+
+    pub(crate) fn computer(&self) -> &dyn Computer {
+        &*self.computer
+    }
+
+    /// Where views are shown, and files.
+    pub(crate) fn among(&self) -> &std::path::Path {
+        &self.among
     }
 
     pub(crate) fn open(&self) {
@@ -739,6 +798,14 @@ impl Changer {
     ) -> Result<Box<dyn Send>, Why> {
         let Found { listed, .. } = found;
         listed.allows(change)?;
+        // What is free has no files.
+        let place = number_of(change)
+            .and_then(|number| listed.part(number))
+            .map(|part| (part.start, part.start.saturating_add(part.length)))
+            .or(is_of_all(change).then_some((0, u64::MAX)));
+        if place.is_some_and(|(from, to)| self.is_looked_at(listed, from, to)) {
+            return Err(Why::InUse(Use::Held));
+        }
         if let Some(part) = number_of(change).and_then(|number| listed.part(number)) {
             let place = (part.start, part.length);
             let is_apart = table::is_apart(&*found.disk, listed.sector, place);
@@ -796,7 +863,16 @@ impl Changer {
     }
 
     fn view(&self, found: &Found, place: (u64, u64), in_use: InUse) -> Result<View, Why> {
-        let view = View::of(found.disk.clone(), place, in_use, self.most, &self.among);
+        self.view_of(found.disk.clone(), place, in_use)
+    }
+
+    pub(crate) fn view_of(
+        &self,
+        disk: Arc<dyn Device>,
+        place: (u64, u64),
+        in_use: InUse,
+    ) -> Result<View, Why> {
+        let view = View::of(disk, place, in_use, self.most, &self.among);
         view.map_err(|error| {
             Why::Tool(format!(
                 "a view of the part can't be shown: {}",
@@ -1318,6 +1394,10 @@ impl Changer {
         };
         if self.is_busy(name, &found.listed) {
             return Err(Why::Busy);
+        }
+        // It can have been cut off on the way from one length to another, so what is open anywhere on the disk counts.
+        if self.is_looked_at(&found.listed, 0, u64::MAX) {
+            return Err(Why::InUse(Use::Held));
         }
         if let State::Ready { step, .. } = &state {
             // After a program has ended, the system can give back what the disk doesn't have yet.

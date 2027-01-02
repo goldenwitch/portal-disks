@@ -286,15 +286,27 @@ impl Format {
         }
     }
 
+    /// Applies the log of an NTFS filesystem, as Windows does at a start. A Windows that is asleep there then can't go on from its sleep.
+    pub(crate) fn apply_log(file: &Path, stop: &AtomicBool) -> Result<(), Refused> {
+        match run("ntfsrecover", &["--kill-fast-restart"], file, stop) {
+            // There is nothing in it to apply.
+            Err((_, Refused::Failed(said))) if said.contains("wiped out") => Ok(()),
+            went => went.map(drop).map_err(|(_, refused)| refused),
+        }
+    }
+
+    /// Empties the log of an NTFS filesystem that can't be applied, as the system doesn't open one whose log it can't read.
+    pub(crate) fn empty_log(file: &Path, stop: &AtomicBool) -> Result<(), Refused> {
+        run("ntfsfix", &[], file, stop)
+            .map(drop)
+            .map_err(|(_, refused)| refused)
+    }
+
     /// Has a Windows that is asleep start anew: applies the filesystem's log, and clears the start of the file that has
     /// Windows' memory, by which Windows knows it.
     pub(crate) fn discard(file: &Path, stop: &AtomicBool) -> Result<(), Refused> {
         let gone = |(_, refused)| refused;
-        match run("ntfsrecover", &["--kill-fast-restart"], file, stop) {
-            // There is nothing in it to apply.
-            Err((_, Refused::Failed(said))) if said.contains("wiped out") => {}
-            went => drop(went.map_err(gone)?),
-        }
+        Self::apply_log(file, stop)?;
         let cluster = cluster(file)?;
         let about =
             run("ntfsinfo", &["-f", "-v", "-F", "hiberfil.sys"], file, stop).map_err(gone)?;

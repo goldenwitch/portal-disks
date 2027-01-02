@@ -12,6 +12,8 @@ mod journals;
 #[cfg(target_os = "linux")]
 mod listings;
 #[cfg(target_os = "linux")]
+mod looks;
+#[cfg(target_os = "linux")]
 mod made;
 #[cfg(target_os = "linux")]
 mod marks;

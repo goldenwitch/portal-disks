@@ -46,7 +46,7 @@ a `Why`, in `NotDone` if the disk has what it had, and otherwise in `CutOff`:
 | `Why` | What it means | What to do |
 | --- | --- | --- |
 | `Protected` | The server's application protects it, and says why. It comes before the other reasons. | Leave it be. |
-| `InUse` | Something has the part in use. A program that merely has it open gets two seconds to let go. Or something has the disk as a whole, though a program that merely has the disk open is no obstacle. A change to the whole disk needs all of it free, also of such programs. | Stop that on the server. |
+| `InUse` | Something has the part in use, such as a client that has its [files](open-the-files.md) open, as `Held`. One that was cut off goes on only once no files of that disk are open. A program that merely has it open gets two seconds to let go. Or something has the disk as a whole, though a program that merely has the disk open is no obstacle. A change to the whole disk needs all of it free, also of such programs. | Stop that on the server. |
 | `Asleep` | A system is asleep on another part, or on the one to be resized. | Start that system, or `Discard` its sleep, also where two are. The whole disk can be erased all the same. |
 | `Unsure` | A Windows can be asleep on another part, and the server can't tell. `Discard` is taken all the same. | Install what the server lacks [to look](#set-up-the-server). |
 | `Changed` | The disk isn't there, or is no longer divided as the person saw, or has other filesystems. | List the disks again, and ask the person again. |
@@ -243,7 +243,7 @@ of a change](../design/changes.md) charts the same from inside.
 - **When the session ends,** calls say `NotAnswered::Lost`. A disk image that the session was giving stops, and any
   other change goes on. Call `follow` with the name in the next session.
 - **When a `Changing` is dropped,** the change goes on, and you can `follow` it again.
-- **A session follows three changes at once,** and gives one disk image. `make`, `finish`, `reverse`, `follow` and
+- **A session follows two changes at once,** and gives one disk image. `make`, `finish`, `reverse`, `follow` and
   `feed` wait for room, which there is once one is over, or its `Changing` and `Feeding` are dropped.
 - **`stop` doesn't wait for that room,** and knows only the changes that the server has begun. To take back a `make`
   that still waits, drop its future.
@@ -381,7 +381,8 @@ Before the server's application restarts the computer:
 
 1. Show what `server.under_way()` gives, and ask. A disk image that is being written, or a part that is being
    formatted, can be cut off. Any other is not done, unless it is in its last step.
-2. Call `server.close()`, which begins nothing new, and returns once none is under way. That can take as long as
+2. Call `server.close()`, which begins nothing new, closes the [files](open-the-files.md) that clients have open, and
+   returns once no change is under way. That can take as long as
    reading a disk image back.
 3. Restart the computer. If it doesn't restart after all, `server.open()` takes changes again.
 

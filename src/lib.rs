@@ -23,6 +23,7 @@ mod fuse;
 mod holds;
 #[cfg(target_os = "linux")]
 mod linux;
+mod look;
 mod server;
 mod serving;
 mod table;
@@ -34,7 +35,7 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-pub use asking::{Changing, Feeding, Is, Known, NotAnswered, Said};
+pub use asking::{Changing, Feeding, Files, Is, Known, NotAnswered, Said};
 pub use change::{Change, CutOff, Format, Outcome, Target, Why};
 pub use client::{Client, ClientBindings, ClientKinds, Listing, NotListed};
 pub use disk::{Disk, Etag, Has, Holds, Part, Space, Table, Use};
@@ -47,6 +48,10 @@ contracts_behaviors::include_contract!(disks);
 #[doc = include_str!("../docs/see-the-disks.md")]
 #[cfg(doctest)]
 struct SeeTheDisks;
+
+#[doc = include_str!("../docs/open-the-files.md")]
+#[cfg(doctest)]
+struct OpenTheFiles;
 
 #[doc = include_str!("../docs/change-the-disks.md")]
 #[cfg(doctest)]

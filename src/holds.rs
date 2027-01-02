@@ -204,6 +204,17 @@ fn filesystem(start: &[u8]) -> Option<Found> {
     None
 }
 
+/// Whether a filesystem of this kind that starts so has some of it on other disks: a Btrfs of several, or an ext that keeps its log
+/// elsewhere. The marks of one that was there before can be left beside it, so the kind counts.
+pub(crate) fn is_spread(kind: &str, start: &[u8]) -> bool {
+    let (ext, btrfs) = (&start[1024..2048], &start[65536..]);
+    match kind {
+        "ext2" | "ext3" | "ext4" => u32_at(ext, 92) & 0x4 != 0 && u32_at(ext, 224) == 0,
+        "btrfs" => u64_at(btrfs, 136) != 1,
+        _ => false,
+    }
+}
+
 /// An ext2, ext3 or ext4 filesystem, by its superblock.
 fn ext(superblock: &[u8]) -> Found {
     let (compatible, incompatible, read_only) = (

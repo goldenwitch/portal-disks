@@ -13,6 +13,7 @@ reasons of their own, such as rescuing a computer that won't start.
 
 - **[See the disks](docs/see-the-disks.md):** the partitions of each disk, what is on each partition, how much of the
   disk is in no partition, and what is using the disk.
+- **[Open the files](docs/open-the-files.md):** read the files of a partition, without changing anything on the disk.
 - **[Change the disks](docs/change-the-disks.md):** make, delete and format partitions, resize partitions, give a disk
   an empty partition table, and write a disk image. A change that was cut off can be finished, and some kinds of change
   can be reversed instead.
@@ -20,14 +21,17 @@ reasons of their own, such as rescuing a computer that won't start.
 | | Linux | Windows |
 | --- | --- | --- |
 | Share its disks | ✓, as root | |
-| See and change the disks of the other computer | ✓ | ✓ |
+| See and change the disks of the other computer, and open their files | ✓ | ✓ |
 
 | | NTFS | ext4 | ext2 and ext3 | FAT |
 | --- | --- | --- | --- | --- |
 | Format a partition | ✓ | ✓ | | ✓ |
 | Resize a partition | ✓ | ✓ | ✓ | |
+| Open the files | ✓ | ✓ | ✓ | ✓ |
 
-Whoever is at the computer that asks can change every disk that isn't in use on the computer with the disks, except the
+The files of exFAT, XFS, Btrfs and ISO 9660 can be opened too.
+
+Whoever is at the computer that asks can read every file, and can change every disk that isn't in use on the computer with the disks, except the
 disks and partitions that the application [protects](docs/change-the-disks.md#set-up-the-server). Deleting a partition,
 or giving a disk an empty partition table, doesn't erase the old data: most of it stays on the disk, where a data
 recovery program can find it.
@@ -68,8 +72,8 @@ weakness that someone could use against others
 ## Develop it
 
 You need the current stable Rust. On Linux the tests also need `dosfstools`, `e2fsprogs`, `fdisk`, `fuse3`, `gdisk`,
-`ntfs-3g` and `util-linux`, and to be allowed to use FUSE. One test needs root, and a disk that the kernel makes in
-memory: `sudo modprobe scsi_debug dev_size_mb=200`, and then `cargo test --lib -- --ignored`.
+`ntfs-3g` and `util-linux`, and to be allowed to use FUSE. A few tests need root, `btrfs-progs`, `xfsprogs`, and a disk
+that the kernel makes in memory: `sudo modprobe scsi_debug dev_size_mb=200`, and then `cargo test --lib -- --ignored`.
 
 ```sh
 cargo fmt --all -- --check

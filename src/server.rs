@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::bytes::{Bytes, Within};
-use crate::change::{Change, Format, Target};
+use crate::change::{Change, Format, Target, Why};
 use crate::changer::{Changer, Protects};
 use crate::disk::{Disk, Etag, Has, Holds, Part, Space, Table, Use};
 use crate::disks::{self, list};
@@ -31,6 +31,7 @@ pub type ServerBindings = disks::server::Bindings<
     crate::serving::Taking,
     Arc<[u8]>,
     (),
+    crate::serving::Looking,
     crate::serving::Ranging,
     (),
     (),
@@ -53,6 +54,9 @@ pub struct UnderWay {
 
 /// How long a disk has to be read. One that takes longer is listed as not read.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// How long files have to be closed before a restart.
+const TO_CLOSE: Duration = Duration::from_secs(10);
 
 /// How long it can take to find out whether a Windows is asleep on a disk. A listing is good without it, and says then that it can't tell.
 const TO_WAKE: Duration = Duration::from_secs(5);
@@ -105,6 +109,8 @@ pub(crate) trait Computer: Send + Sync + 'static {
     fn has(&self, name: &str, folder: &std::path::Path) -> bool;
     /// Has the system see a disk's parts as they are now, and says whether it does.
     fn take_up(&self, name: &str) -> bool;
+    /// Opens the filesystem of `kind` that is in `file`, in the new folder `at`, until what this gives is dropped.
+    fn mount(&self, file: &Path, kind: &str, with: &str, at: &Path) -> Result<Box<dyn Send>, Why>;
 }
 
 impl Disk {
@@ -183,7 +189,12 @@ impl Server {
         )
     }
 
-    fn with(computer: Arc<dyn Computer>, protects: Protects, most: u64, among: PathBuf) -> Self {
+    pub(crate) fn with(
+        computer: Arc<dyn Computer>,
+        protects: Protects,
+        most: u64,
+        among: PathBuf,
+    ) -> Self {
         let changer = Changer::new(computer.clone(), protects.clone(), most, among.clone());
         Self {
             computer,
@@ -238,9 +249,23 @@ impl Server {
         works.collect()
     }
 
-    /// Begins no change any more, stops those that can be stopped, and returns once none is under way, so that the computer can restart.
+    /// Begins no change any more, stops those that can be stopped, and closes the files that clients have open. It returns once nothing is
+    /// under way, so that the computer can restart.
     pub async fn close(&self) {
         self.changer.close();
+        let looks = self.changer.looks().clone();
+        let closing = looks.into_iter().map(|look| {
+            let changer = self.changer.clone();
+            tokio::task::spawn_blocking(move || changer.looked(&look))
+        });
+        let closing: Vec<_> = closing.collect();
+        // One on a disk that doesn't answer can't be closed, and keeps no computer from restarting.
+        let _ = tokio::time::timeout(TO_CLOSE, async {
+            for closes in closing {
+                let _ = closes.await;
+            }
+        })
+        .await;
         while !self.changer.under_way().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -262,6 +287,7 @@ impl Server {
             erase: kinds.erase,
             image: kinds.image,
             keep: kinds.keep,
+            look: kinds.look,
             range: kinds.range,
             recall: kinds.recall,
             settle: kinds.settle,

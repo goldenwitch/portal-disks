@@ -84,6 +84,16 @@ impl Computer for Made {
         false
     }
 
+    fn mount(
+        &self,
+        _: &std::path::Path,
+        _: &str,
+        _: &str,
+        _: &std::path::Path,
+    ) -> Result<Box<dyn Send>, crate::Why> {
+        unreachable!("no files are opened")
+    }
+
     fn open(&self, name: &str) -> io::Result<Box<dyn Bytes>> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         let mut disks = self.disks.iter().flatten();

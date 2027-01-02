@@ -5,7 +5,9 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use crate::engine::{Device, Piece};
 
@@ -103,6 +105,8 @@ pub(crate) struct Shown {
     /// How much at the start is shown as zeros until it is written, whatever is there.
     blank: u64,
     state: Mutex<State>,
+    /// Nothing that is read from the disk is given any more. It is apart from the state, which a read that the disk doesn't answer keeps.
+    ended: AtomicBool,
 }
 
 /// The view, for as long as it is held.
@@ -155,6 +159,7 @@ impl View {
             most,
             blank,
             state: Mutex::new(state),
+            ended: AtomicBool::new(false),
         });
         let folder = among.join(format!("portal-disks-{}", crate::Name::new()));
         std::fs::create_dir(&folder)?;
@@ -176,6 +181,18 @@ impl View {
     /// How many bytes went to the disk so far.
     pub(crate) fn written(&self) -> u64 {
         self.shown.state().written
+    }
+
+    /// Lets go of the disk, though a program can still have the file open, which then can't read on. What is left of it goes once no program has,
+    /// which is waited for, but not for long.
+    pub(crate) fn end(self) {
+        self.shown.ended.store(true, Ordering::SeqCst);
+        let (goes, gone) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(self);
+            let _ = goes.send(());
+        });
+        let _ = gone.recv_timeout(Duration::from_secs(1));
     }
 
     /// Why the tool could not go on, if it was the view.
@@ -261,6 +278,10 @@ impl Shown {
                 at: self.from + at,
             })
         });
+        // A change can have begun there while it was read.
+        if self.ended.load(Ordering::SeqCst) {
+            return Err(io::Error::other("the view of the part is over"));
+        }
         went.map_err(|failed| self.fail(failed))
     }
 

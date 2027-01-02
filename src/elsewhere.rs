@@ -3,9 +3,11 @@
 //! same, and says so to whoever asks.
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::bytes::Bytes;
+use crate::change::Why;
 use crate::engine::Device;
 use crate::server::{Computer, Known};
 
@@ -34,10 +36,13 @@ impl Computer for Elsewhere {
     fn claim(&self, _: &str, _: Option<u64>) -> io::Result<Box<dyn Send>> {
         none()
     }
-    fn has(&self, _: &str, _: &std::path::Path) -> bool {
+    fn has(&self, _: &str, _: &Path) -> bool {
         false
     }
     fn take_up(&self, _: &str) -> bool {
         false
+    }
+    fn mount(&self, _: &Path, _: &str, _: &str, _: &Path) -> Result<Box<dyn Send>, Why> {
+        Err(Why::Unlisted(WHY.to_owned()))
     }
 }

@@ -16,7 +16,7 @@ use crate::bytes::u64_at;
 use crate::change::{Change, CutOff, Outcome, Target, Why};
 use crate::client::{Client, ClientKinds, shown};
 use crate::disk::Use;
-use crate::disks::{self, change, changes, erase, image, keep, range, recall, settle, which};
+use crate::disks::{self, change, changes, erase, image, keep, look, range, recall, settle, which};
 use crate::journal::{Journal, Name};
 use crate::later::{Later, cut};
 
@@ -211,11 +211,39 @@ fn why(code: u64, text: &str, at: u64) -> Result<Why, NotAnswered> {
 }
 
 /// A conversation that is cancelled as this is dropped. It is refused where it has ended, which is as well.
-struct Asked<'a, S: Session>(&'a ClientKinds<S>, ConversationId);
+struct Asked<S: Session>(ClientKinds<S>, ConversationId);
 
-impl<S: Session> Drop for Asked<'_, S> {
+impl<S: Session> Drop for Asked<S> {
     fn drop(&mut self) {
         let _ = self.0.cancel(self.1, "");
+    }
+}
+
+/// The files of a part, which are open on the server. They are closed as this is dropped.
+pub struct Files<S: Session> {
+    folder: String,
+    is_current: bool,
+    said: Awaited<look::Received>,
+    _asked: Asked<S>,
+}
+
+impl<S: Session> Files<S> {
+    /// The folder on the server that they are in.
+    #[must_use]
+    pub fn folder(&self) -> &str {
+        &self.folder
+    }
+
+    /// Whether the files that were saved last are there. They can be missing from an NTFS whose Windows lost its power, where the server
+    /// couldn't apply its log.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.is_current
+    }
+
+    /// Returns once they are closed, though this is held: the server is to restart, or the session is over.
+    pub async fn closed(&mut self) {
+        let _ = self.said.next().await;
     }
 }
 
@@ -397,12 +425,54 @@ impl<S: Session> Client<S> {
         let said = self.kinds().range.open_awaited_when_room(asked, ()).await;
         let mut said = said.map_err(|refusal| refused(&refusal))?;
         // If this is dropped as it waits, another can be asked for at once.
-        let _asked = Asked(self.kinds(), said.id());
+        let _asked = Asked(self.kinds().clone(), said.id());
         match said.next().await {
             Next::Received(range::Received::Between(it)) => Ok((it.least, it.most)),
             Next::Received(range::Received::NoRange(it)) => {
                 Err(NotAnswered::Refused(why(it.why, &it.text, it.at)?))
             }
+            Next::End(end) => Err(over(&end)),
+        }
+    }
+
+    /// Opens the files of part `number` of the disk that is `target`, or of the disk as a whole, where that has a filesystem and no parts.
+    /// Nothing on the disk changes. They can be read for as long as what this gives is held, and no one can change that part meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// Why they can't be opened, such as [`Why::NoFiles`].
+    pub async fn files(
+        &self,
+        target: &Target,
+        number: Option<u64>,
+    ) -> Result<Files<S>, NotAnswered> {
+        // 0 stands for the disk as a whole.
+        if number == Some(0) {
+            return Err(NotAnswered::Refused(Why::NoPart));
+        }
+        let asked = disks::Look {
+            target: target.to_bytes(),
+            number: number.unwrap_or(0),
+        };
+        let said = self.kinds().look.open_awaited_when_room(asked, ()).await;
+        let said = said.map_err(|refusal| refused(&refusal))?;
+        let asked = Asked(self.kinds().clone(), said.id());
+        let mut files = Files {
+            folder: String::new(),
+            is_current: false,
+            said,
+            _asked: asked,
+        };
+        match files.said.next().await {
+            Next::Received(look::Received::Seen(it)) => {
+                files.folder = it.folder;
+                files.is_current = it.current;
+                Ok(files)
+            }
+            Next::Received(look::Received::NotSeen(it)) => {
+                Err(NotAnswered::Refused(why(it.why, &it.text, it.at)?))
+            }
+            Next::Received(look::Received::Closed) => Err(NotAnswered::Fault),
             Next::End(end) => Err(over(&end)),
         }
     }

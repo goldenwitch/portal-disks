@@ -34,6 +34,22 @@ and the library is what it calls.
 - **A disk doesn't answer:** the others are listed meanwhile, and that one is listed as not read.
 - **It has a table for sectors of another size:** the listing says that, and not that the disk is empty or unknown.
 
+## Open the files of a part
+
+1. The person chooses a part. The application asks for its files, with the etag from the listing that it showed.
+2. The server sees that nothing has the part in use, and that no change to the disk is under way, and has the part for
+   itself.
+3. Its system opens the filesystem, and applies its log in memory. The application gets the folder.
+4. The person looks through the files, and copies some. The application closes them.
+
+- **It is encrypted, empty, or of a RAID or LVM:** the person is told that it has no files that can be opened.
+- **It is mounted already:** the person is told where, and the files can be read there.
+- **It is an NTFS whose log can't be applied:** the files are opened, and the person is told that the newest can be
+  missing.
+- **Its filesystem is on other disks too:** it isn't opened, and the person is told why.
+- **The disk fails as a file is read:** reading that file fails. The others can still be read.
+- **The session ends, or the computer is to restart:** the files are closed, also where one is being read.
+
 ## Make room beside a system
 
 1. The person chooses a part. The application asks how small it can be.
