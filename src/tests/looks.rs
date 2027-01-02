@@ -41,7 +41,7 @@ struct Asked {
     /// A program that reads on once the files are closed.
     reader: Mutex<Option<fs::File>>,
     /// Nothing is opened while someone else has this.
-    turn: Mutex<()>,
+    turn: tokio::sync::Mutex<()>,
 }
 
 /// A computer whose system opens no filesystem. What stands for one writes where its log would be written back, and has one file.
@@ -123,7 +123,7 @@ impl System for Opens {
     }
     fn mount(&self, file: &Path, kind: &str, with: &str, at: &Path) -> Result<Box<dyn Send>, Why> {
         let opened = (kind.to_owned(), with.to_owned());
-        let _turn = self.asked.turn.lock().expect("unpoisoned");
+        let _turn = self.asked.turn.blocking_lock();
         self.asked.opened.lock().expect("unpoisoned").push(opened);
         if let Some(why) = self.asked.refuses.lock().expect("unpoisoned").clone() {
             return Err(why);
@@ -292,7 +292,7 @@ async fn a_restart_that_comes_as_files_are_opened_leaves_none_open() {
     let target = served.listed().await.target();
     asked.slow.store(300, Ordering::SeqCst);
     let (opens, close) = {
-        let turn = asked.turn.lock().expect("unpoisoned");
+        let turn = asked.turn.lock().await;
         let client = served.client.clone();
         let opens = tokio::spawn(async move { client.files(&target, Some(1)).await });
         while asked.claimed.lock().expect("unpoisoned").is_empty() {
@@ -350,20 +350,54 @@ async fn a_filesystem_that_is_on_other_disks_too_is_not_opened() {
 
 #[tokio::test]
 async fn an_ntfs_says_whether_its_log_was_applied() {
-    let (served, _) = made_up().await;
-    let before = |disk: &Path| fs::read(disk).expect("read");
+    let (served, asked) = made_up().await;
     fill(&served.disk, 17 * MIB, 40, "mkntfs", &["-q", "-F", "-f"]);
-    let made = before(&served.disk);
+    // What a Btrfs of several disks left there, as a quick format does, says nothing of it.
+    write(&served.disk, 17 * MIB + 65600, b"_BHRfS_M");
     assert!(served.files(Some(2)).await.expect("opened").is_current());
-    // One of which there is no more than its first sector.
-    write(
-        &served.disk,
-        17 * MIB + 4096,
-        &vec![0xFF; 39 * MIB as usize],
-    );
-    let broken = before(&served.disk);
-    assert!(!served.files(Some(2)).await.expect("opened").is_current());
-    assert!(before(&served.disk) == broken && broken != made);
+    // A log that is unused is all ones, and one that isn't a log can't be applied.
+    let disk = fs::read(&served.disk).expect("read");
+    let unused = [0xFF; MIB as usize];
+    let log = disk.windows(unused.len()).position(|bytes| bytes == unused);
+    let log = log.expect("a log") as u64;
+    write(&served.disk, log, &[0x41; 65536]);
+    let broken = fs::read(&served.disk).expect("read");
+    let files = served.files(Some(2)).await.expect("opened");
+    assert!(!files.is_current());
+    // The system opens none with such a log, so it is given one that is empty, and the disk keeps what it has.
+    let reader = asked.reader.lock().expect("unpoisoned").take();
+    let mut given = vec![0; 65536];
+    let reader = reader.expect("open");
+    reader
+        .read_exact_at(&mut given, log - 17 * MIB)
+        .expect("read");
+    assert!(given == unused[..65536]);
+    assert!(fs::read(&served.disk).expect("read") == broken);
+}
+
+#[tokio::test]
+async fn files_that_can_not_be_closed_keep_no_computer_from_restarting() {
+    let (served, asked) = made_up().await;
+    let target = served.listed().await.target();
+    let client = served.client.clone();
+    let turn = asked.turn.lock().await;
+    let opens = tokio::spawn(async move { client.files(&target, Some(1)).await });
+    while asked.claimed.lock().expect("unpoisoned").is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The system opens them for as long as `turn` is held.
+    tokio::time::pause();
+    let mut close = std::pin::pin!(served.server.close());
+    for _ in 0..2 {
+        let soon =
+            std::future::poll_fn(|context| std::task::Poll::Ready(close.as_mut().poll(context)));
+        assert!(soon.await.is_pending());
+        tokio::time::advance(Duration::from_secs(6)).await;
+    }
+    close.await;
+    drop(turn);
+    tokio::time::resume();
+    drop(opens.await.expect("asked"));
 }
 
 #[tokio::test]

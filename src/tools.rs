@@ -295,6 +295,13 @@ impl Format {
         }
     }
 
+    /// Empties the log of an NTFS filesystem that can't be applied, as the system doesn't open one whose log it can't read.
+    pub(crate) fn empty_log(file: &Path, stop: &AtomicBool) -> Result<(), Refused> {
+        run("ntfsfix", &[], file, stop)
+            .map(drop)
+            .map_err(|(_, refused)| refused)
+    }
+
     /// Has a Windows that is asleep start anew: applies the filesystem's log, and clears the start of the file that has
     /// Windows' memory, by which Windows knows it.
     pub(crate) fn discard(file: &Path, stop: &AtomicBool) -> Result<(), Refused> {

@@ -100,12 +100,17 @@ impl Look {
 
     /// Closes the files, or has them not opened. Nothing of it is left once this returns, whoever closed them.
     pub(crate) fn close(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop();
         let mut files = self.files();
         if let Some(files) = files.take() {
             files.close();
         }
         self.closed.notify_one();
+    }
+
+    /// Says that no one wants it any more. It is to be closed then.
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -155,7 +160,7 @@ impl Look {
         // The system would open the other disks itself, and write to them.
         let mut start = view.first(START)?;
         start.resize(START as usize, 0);
-        if holds::is_spread(&start) {
+        if holds::is_spread(kind, &start) {
             return Err(Why::Spread);
         }
         // The system itself leaves the log of an NTFS that is only read, and applies those of the others.
@@ -168,7 +173,10 @@ impl Look {
             // What was applied of it can make no sense without the rest.
             Err(_) => {
                 view.end();
-                (shown()?, false)
+                let view = shown()?;
+                // Where this fails too, the system says what is wrong.
+                let _ = Format::empty_log(&view.file(), &self.stop);
+                (view, false)
             }
         };
         if self.is_stopped() {
@@ -267,6 +275,31 @@ pub(crate) mod linux {
         Ok(String::from_utf8_lossy(&ran.stdout).trim().to_owned())
     }
 
+    /// Whether the system keeps a Btrfs apart from every other that says that it is the same one, such as the disk that it is a view of,
+    /// or a copy of that. Before Linux 6.7, it takes them for one filesystem, and writes to all.
+    fn keeps_apart(release: &str) -> bool {
+        let mut numbers = release
+            .split(['.', '-'])
+            .map(|part| part.parse().unwrap_or(0));
+        let (major, minor): (u32, u32) = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+        (major, minor) >= (6, 7)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_btrfs_is_opened_only_where_it_is_kept_apart() {
+        for (release, keeps) in [
+            ("5.15.0-91-generic", false),
+            ("6.6.0", false),
+            ("6.7-rc1", true),
+            ("6.8.0-163-generic", true),
+            ("7.0.1", true),
+            ("", false),
+        ] {
+            assert_eq!(keeps_apart(release), keeps, "{release}");
+        }
+    }
+
     /// Mounts the filesystem in `file` on the new folder `at`, to be read. Nothing there can be run, or stands for a device.
     pub(crate) fn mount(
         file: &Path,
@@ -274,6 +307,10 @@ pub(crate) mod linux {
         with: &str,
         at: &Path,
     ) -> Result<Box<dyn Send>, Why> {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        if kind == "btrfs" && !keeps_apart(&release) {
+            return Err(Why::Missing("Linux 6.7, which a Btrfs needs".to_owned()));
+        }
         // The file takes what the filesystem writes, so the device isn't one to be read alone.
         let device = losetup(&["--find".as_ref(), "--show".as_ref(), file.as_os_str()])?;
         let device = PathBuf::from(device);

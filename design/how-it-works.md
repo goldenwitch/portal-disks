@@ -59,7 +59,7 @@ the log is applied: what the system writes there is [held back](vocabulary.md), 
 disk itself open only to be read.
 
 The system leaves the log of an NTFS filesystem that is only read, so the server has a tool apply it to the view
-first. Where the tool can't, the files are opened without it, and the client is told that the newest can be missing.
+first. Where the tool can't, the server empties the log in the view instead, and the client is told that the newest files can be missing.
 
 **A filesystem that is on other disks too isn't opened,** such as a Btrfs of several disks, or an ext4 that keeps its
 log on another. The system would open those disks itself, and write to them.

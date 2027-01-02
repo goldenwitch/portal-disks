@@ -144,6 +144,10 @@ pub(crate) fn kinds(changer: &Arc<Changer>) -> Kinds {
         // No one looks at them any more.
         .on_end(move |looking, _| {
             let changer = looked.clone();
+            // Said at once, so that whoever asks next waits for it.
+            if let Some(look) = &looking.0 {
+                look.stop();
+            }
             async move {
                 let closes = move || {
                     if let Some(look) = &looking.0 {

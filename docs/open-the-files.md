@@ -57,11 +57,11 @@ The server's system has to know the filesystem. The library asks it for these, a
 | `exfat` | `exfat` |
 | `fat` | `vfat`, `nls_cp437` and `nls_iso8859-1` |
 | `xfs` | `xfs` |
-| `btrfs` | `btrfs`. Each subvolume is a folder. |
+| `btrfs` | `btrfs`, of Linux 6.7 or newer. An older one can't tell the view from the disk. Each subvolume is a folder. |
 | `iso9660` | `isofs` |
 
 The server also needs `/dev/fuse`, the system's loop devices, `losetup`, of `util-linux`, and, to apply the log of an
-NTFS, `ntfsrecover`, of `ntfs-3g`. What [`holding`](change-the-disks.md#set-up-the-server) allows is for each part that is
+NTFS, `ntfsrecover` and `ntfsfix`, of `ntfs-3g`. What [`holding`](change-the-disks.md#set-up-the-server) allows is for each part that is
 open.
 
 What a system that is [asleep](see-the-disks.md#filesystems) hadn't written to its disk yet can't be read.
@@ -74,7 +74,7 @@ for](change-the-disks.md#when-a-change-is-refused). These mean something of thei
 | `Why` | What it means | What to do |
 | --- | --- | --- |
 | `NoFiles` | The part is empty or encrypted, belongs to a RAID or LVM, or has nothing that the library can open. | |
-| `Spread` | The filesystem is on other disks too, as a Btrfs can be, or an ext4 that keeps its log elsewhere. To open it would write to those. | |
+| `Spread` | The filesystem is on other disks too, as a Btrfs can be, or an ext4 that keeps its log elsewhere. To open it would write to those. An XFS that keeps its log elsewhere is refused by the system, as `Tool`. | |
 | `InUse` | It is mounted on the server, at the path that `Use::Mounted` has, or something else has it, such as another client that has the files open. | Read the files at that path, or wait. |
 | `NoPart` | The disk has no such part, or `None` was given for a disk that has parts. | |
 | `Changed` | The disk isn't there, or is no longer divided as the person saw. | List the disks again. |
